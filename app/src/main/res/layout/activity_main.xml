@@ -12,11 +12,11 @@
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="កម្មវិធីបកប្រែ និងបញ្ចូលសំឡេង AI (Khmer Dubber)"
-            android:textSize="20sp"
+            android:text="កម្មវិធីបកប្រែវីដេអូ AI មានទឹកដម (Khmer Dubber)"
+            android:textSize="19sp"
             android:textStyle="bold"
             android:gravity="center"
-            android:layout_marginBottom="16dp"/>
+            android:layout_marginBottom="14dp"/>
 
         <EditText
             android:id="@+id/etApiKey"
@@ -24,52 +24,68 @@
             android:layout_height="wrap_content"
             android:hint="បិទភ្ជាប់ Gemini API Key នៅទីនេះ"
             android:inputType="textPassword"
-            android:layout_marginBottom="12dp"/>
+            android:layout_marginBottom="10dp"/>
+
+        <Button
+            android:id="@+id/btnPickVideo"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="🎬 ជ្រើសរើសវីដេអូរឿង (.MP4)"
+            android:layout_marginBottom="6dp"/>
+
+        <TextView
+            android:id="@+id/tvSelectedFile"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="មិនទាន់បានរើសវីដេអូទេ"
+            android:textSize="13sp"
+            android:gravity="center"
+            android:layout_marginBottom="10dp"/>
 
         <Button
             android:id="@+id/btnPickFile"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="ជ្រើសរើសឯកសារអត្ថបទ / SRT"
-            android:layout_marginBottom="12dp"/>
+            android:text="📄 ឬរើសឯកសារអត្ថបទ / SRT"
+            android:layout_marginBottom="10dp"/>
 
         <EditText
             android:id="@+id/etInputText"
             android:layout_width="match_parent"
-            android:layout_height="120dp"
-            android:hint="វាយ ឬបិទភ្ជាប់អត្ថបទរឿងនៅទីនេះ..."
+            android:layout_height="90dp"
+            android:hint="វាយអត្ថបទបន្ថែម (បើមិនប្រើវីដេអូ)..."
             android:gravity="top|start"
             android:inputType="textMultiLine"
-            android:layout_marginBottom="12dp"/>
+            android:layout_marginBottom="10dp"/>
 
         <Button
             android:id="@+id/btnTranslate"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="១. បកប្រែមកជាភាសាខ្មែរ"
-            android:layout_marginBottom="12dp"/>
+            android:text="១. ស្តាប់វីដេអូ &amp; បកប្រែបែបមានទឹកដម"
+            android:layout_marginBottom="10dp"/>
 
         <EditText
             android:id="@+id/etOutputText"
             android:layout_width="match_parent"
-            android:layout_height="140dp"
-            android:hint="លទ្ធផលបកប្រែភាសាខ្មែរ..."
+            android:layout_height="130dp"
+            android:hint="អត្ថបទបកប្រែភាសាខ្មែរតាមអារម្មណ៍តួអង្គ..."
             android:gravity="top|start"
             android:inputType="textMultiLine"
-            android:layout_marginBottom="12dp"/>
+            android:layout_marginBottom="10dp"/>
 
         <Button
-            android:id="@+id/btnSpeak"
+            android:id="@+id/btnGenerateVoice"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="២. ស្តាប់សំឡេងនិយាយខ្មែរ (Play Voice)"
+            android:text="២. បង្កើតសំឡេង AI មានទឹកដម (Gemini Audio)"
             android:layout_marginBottom="8dp"/>
 
         <Button
-            android:id="@+id/btnSaveAudio"
+            android:id="@+id/btnPlayAudio"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="៣. រក្សាទុក File សំឡេង (Save WAV)"
+            android:text="៣. ចាក់ស្តាប់សំឡេងដែលបង្កើតរួច (Play)"
             android:layout_marginBottom="8dp"/>
 
         <Button
