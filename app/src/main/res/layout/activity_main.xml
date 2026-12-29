@@ -1,12 +1,82 @@
 <?xml version="1.0" encoding="utf-8"?>
-<ScrollView xmlns:android="http://schemas.android.com/apk/res/android" android:layout_width="match_parent" android:layout_height="match_parent" android:padding="16dp">
-    <LinearLayout android:layout_width="match_parent" android:layout_height="wrap_content" android:orientation="vertical">
-        <TextView android:layout_width="match_parent" android:layout_height="wrap_content" android:text="កម្មវិធីបកប្រែរឿង AI (Khmer Dubber)" android:textSize="20sp" android:textStyle="bold" android:gravity="center" android:layout_marginBottom="12dp"/>
-        <EditText android:id="@+id/etKey" android:layout_width="match_parent" android:layout_height="wrap_content" android:hint="បិទភ្ជាប់ Gemini API Key នៅទីនេះ" android:layout_marginBottom="8dp"/>
-        <Button android:id="@+id/btnPick" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="ជ្រើសរើសឯកសារអត្ថបទ / SRT" android:layout_marginBottom="8dp"/>
-        <EditText android:id="@+id/etInput" android:layout_width="match_parent" android:layout_height="140dp" android:hint="វាយ ឬបិទភ្ជាប់អត្ថបទរឿងនៅទីនេះ..." android:gravity="top" android:layout_marginBottom="8dp"/>
-        <Button android:id="@+id/btnRun" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="បកប្រែមកជាភាសាខ្មែរ" android:layout_marginBottom="12dp"/>
-        <TextView android:id="@+id/tvOut" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="លទ្ធផលបកប្រែ..." android:textSize="16sp" android:minHeight="140dp" android:layout_marginBottom="8dp"/>
-        <Button android:id="@+id/btnCopy" android:layout_width="match_parent" android:layout_height="wrap_content" android:text="ចម្លងអត្ថបទខ្មែរ (Copy)"/>
+<ScrollView xmlns:android="http://android.com"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:padding="16dp">
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical">
+
+        <TextView
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="កម្មវិធីបកប្រែ និងបញ្ចូលសំឡេង AI (Khmer Dubber)"
+            android:textSize="20sp"
+            android:textStyle="bold"
+            android:gravity="center"
+            android:layout_marginBottom="16dp"/>
+
+        <EditText
+            android:id="@+id/etApiKey"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:hint="បិទភ្ជាប់ Gemini API Key នៅទីនេះ"
+            android:inputType="textPassword"
+            android:layout_marginBottom="12dp"/>
+
+        <Button
+            android:id="@+id/btnPickFile"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="ជ្រើសរើសឯកសារអត្ថបទ / SRT"
+            android:layout_marginBottom="12dp"/>
+
+        <EditText
+            android:id="@+id/etInputText"
+            android:layout_width="match_parent"
+            android:layout_height="120dp"
+            android:hint="វាយ ឬបិទភ្ជាប់អត្ថបទរឿងនៅទីនេះ..."
+            android:gravity="top|start"
+            android:inputType="textMultiLine"
+            android:layout_marginBottom="12dp"/>
+
+        <Button
+            android:id="@+id/btnTranslate"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="១. បកប្រែមកជាភាសាខ្មែរ"
+            android:layout_marginBottom="12dp"/>
+
+        <EditText
+            android:id="@+id/etOutputText"
+            android:layout_width="match_parent"
+            android:layout_height="140dp"
+            android:hint="លទ្ធផលបកប្រែភាសាខ្មែរ..."
+            android:gravity="top|start"
+            android:inputType="textMultiLine"
+            android:layout_marginBottom="12dp"/>
+
+        <Button
+            android:id="@+id/btnSpeak"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="២. ស្តាប់សំឡេងនិយាយខ្មែរ (Play Voice)"
+            android:layout_marginBottom="8dp"/>
+
+        <Button
+            android:id="@+id/btnSaveAudio"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="៣. រក្សាទុក File សំឡេង (Save WAV)"
+            android:layout_marginBottom="8dp"/>
+
+        <Button
+            android:id="@+id/btnCopy"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="ចម្លងអត្ថបទខ្មែរ (Copy)"/>
+
     </LinearLayout>
 </ScrollView>
