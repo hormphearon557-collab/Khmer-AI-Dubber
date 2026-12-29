@@ -142,7 +142,7 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                     "មាន key: \"time\" (ឧ. \"00:01 - 00:04\"), \"src\" (អក្សរចិនលើអេក្រង់), \"character\" (ជ្រើសរើសមួយ: MALE, FEMALE, CHILD, ELDER_MALE, ELDER_FEMALE), " +
                     "\"acting\" (របៀបលើកដាក់ទឹកដមសំឡេងខ្លីៗជាភាសាខ្មែរតាមសាច់រឿង ឧ. និយាយខឹងសម្បា, និយាយយំអួលដើមក, និយាយខ្សឹបៗ), និង \"kh\" (បកប្រែជាភាសាខ្មែរនិយាយធម្មជាតិ ខ្លីៗទាន់រូបភាព មានដកឃ្លា និងសញ្ញា ! ? ...)។"
 
-                val parts = JSONArray().put(JSONObject().put("file_data", JSONObject().put("mime_type", mimeType).put("file_uri", fileUri))).put(JSONObject().put("text", prompt.toString()))
+                val parts = JSONArray().put(JSONObject().put("file_data", JSONObject().put("mime_type", mimeType).put("file_uri", fileUri))).put(JSONObject().put("text", "$prompt" as Any)))
                 val payload = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", parts)))
 
                 val conn = (URL("https://${apiHost()}/v1beta/models/gemini-2.5-flash:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
@@ -231,7 +231,7 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
         val prompt = "អ្នកគឺជាតារាបញ្ចូលសំឡេងភាពយន្តខ្មែរ។ សូមសម្ដែងទឹកដមសំឡេងតាមការណែនាំនេះ៖ [$acting]។ អានឱ្យមានមនោសញ្ចេតនា លើកដាក់សំឡេងដូចមនុស្សពិត ហាមអានរឹងដូចម៉ាស៊ីន៖\n\n$text"
         val speechCfg = JSONObject().put("voiceConfig", JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voiceName)))
         val genCfg = JSONObject().put("responseModalities", JSONArray().put("AUDIO")).put("speechConfig", speechCfg)
-        val payload = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt.toString()))))).put("generationConfig", genCfg)
+        val payload = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", "$prompt" as Any)))))).put("generationConfig", genCfg)
 
         val conn = (URL("https://${apiHost()}/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
             requestMethod = "POST"; setRequestProperty("Content-Type", "application/json; charset=UTF-8"); doOutput = true
