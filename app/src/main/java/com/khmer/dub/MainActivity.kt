@@ -131,7 +131,7 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
             try {
                 val videoBytes = contentResolver.openInputStream(videoUri)?.use { it.readBytes() } ?: return@Thread
                 val mimeType = contentResolver.getType(videoUri) ?: "video/mp4"
-                val upConn = (URL("https://\({apiHost()}/upload/v1beta/files?uploadType=media&key=\)API_KEY").openConnection() as HttpURLConnection).apply {
+                val upConn = (URL("https://${apiHost()/upload/v1beta/files?uploadType=media&key=\)API_KEY").openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"; setRequestProperty("X-Goog-Upload-Protocol", "raw"); setRequestProperty("Content-Type", mimeType); doOutput = true
                 }
                 upConn.outputStream.use { it.write(videoBytes) }
@@ -277,7 +277,7 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                     val (startSec, durSec) = parseTimeRangeSec(seg.time)
                     val segPcm = fetchGeminiTtsPcm(seg.kh, seg.character, seg.acting, durSec)
                     val startByte = ((startSec * 24000).toInt() * 2).coerceIn(0, fullVoicePcm.size)
-                    val copyLen = min(segPcm.size, fullVoicePcm.size - startByte)
+                    val copyLen = minOf(segPcm.size, fullVoicePcm.size - startByte)
                     if (copyLen > 0) System.arraycopy(segPcm, 0, fullVoicePcm, startByte, copyLen)
                 }
                 val mixedPcm = mixPcmAudio(bgmPcm, fullVoicePcm)
