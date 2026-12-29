@@ -149,7 +149,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun translateWithGemini(apiKey: String, text: String) {
         Thread {
             try {
-                val host = "https://googleapis.com"
+                val host = "generativelanguage.googleapis.com"
                 val path = "/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey"
                 val url = URL("https://$host$path")
                 val conn = url.openConnection() as HttpURLConnection
