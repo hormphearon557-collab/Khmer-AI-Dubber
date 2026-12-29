@@ -141,11 +141,11 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                 val prompt = "អ្នកគឺជាអ្នកដឹកនាំបញ្ចូលសំឡេងរឿងចិន-ខ្មែរអាជីព។ សូមមើលរូបភាព និងអក្សរចិន (Subtitle) នៅលើអេក្រង់វីដេអូនេះ រួចបំបែកជាឃ្លាៗតាមម៉ោងជាក់ស្តែង ហើយឆ្លើយជា JSON Array តែប៉ុណ្ណោះ៖\n" +
                     "មាន key: \"time\" (ឧ. \"00:01 - 00:04\"), \"src\" (អក្សរចិនលើអេក្រង់), \"character\" (ជ្រើសរើសមួយ: MALE, FEMALE, CHILD, ELDER_MALE, ELDER_FEMALE), " +
                     "\"acting\" (របៀបលើកដាក់ទឹកដមសំឡេងខ្លីៗជាភាសាខ្មែរតាមសាច់រឿង ឧ. និយាយខឹងសម្បា, និយាយយំអួលដើមក, និយាយខ្សឹបៗ), និង \"kh\" (បកប្រែជាភាសាខ្មែរនិយាយធម្មជាតិ ខ្លីៗទាន់រូបភាព មានដកឃ្លា និងសញ្ញា ! ? ...)។"
-
-                val parts = JSONArray().put(JSONObject().put("file_data", JSONObject().put("mime_type", mimeType).put("file_uri", fileUri))).put(JSONObject().put("text", "$prompt" as Any)))
-                val payload = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", parts)))
-
-                val conn = (URL("https://${apiHost()}/v1beta/models/gemini-2.5-flash:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
+                val fd = JSONObject(); fd.put("mime_type", mimeType as Any); fd.put("file_uri", fileUri as Any)
+                val p1 = JSONObject(); p1.put("file_data", fd as Any)
+                val p2 = JSONObject(); p2.put("text", prompt as Any)
+                val parts = JSONArray(); parts.put(p1); parts.put(p2)
+                val payload = JSONObject(); payload.put("contents", JSONArray().put(JSONObject().put("parts", parts as Any)))
                     requestMethod = "POST"; setRequestProperty("Content-Type", "application/json; charset=UTF-8"); doOutput = true
                 }
                 OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payload.toString()) }
