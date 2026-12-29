@@ -146,6 +146,7 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                 val p2 = JSONObject(); p2.put("text", prompt as Any)
                 val parts = JSONArray(); parts.put(p1); parts.put(p2)
                 val payload = JSONObject(); payload.put("contents", JSONArray().put(JSONObject().put("parts", parts as Any)))
+                val conn = (URL("https://${apiHost()}/v1beta/models/gemini-2.5-flash:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"; setRequestProperty("Content-Type", "application/json; charset=UTF-8"); doOutput = true
                 }
                 OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payload.toString()) }
