@@ -3,68 +3,43 @@
     android:layout_width="match_parent"
     android:layout_height="match_parent"
     android:padding="16dp">
-
     <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="wrap_content"
         android:orientation="vertical">
-
         <TextView
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="កម្មវិធីបកប្រែវីដេអូ AI មានទឹកដម (Khmer Dubber)"
-            android:textSize="19sp"
+            android:textSize="18sp"
             android:textStyle="bold"
             android:gravity="center"
-            android:layout_marginBottom="14dp"/>
-
+            android:layout_marginBottom="10dp"/>
         <EditText
             android:id="@+id/etApiKey"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:hint="បិទភ្ជាប់ Gemini API Key នៅទីនេះ"
             android:inputType="textPassword"
-            android:layout_marginBottom="10dp"/>
-
+            android:layout_marginBottom="8dp"/>
         <Button
             android:id="@+id/btnPickVideo"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="🎬 ជ្រើសរើសវីដេអូរឿង (.MP4)"
-            android:layout_marginBottom="6dp"/>
-
+            android:text="🎬 ១. ជ្រើសរើសវីដេអូរឿង (.MP4)"/>
         <TextView
             android:id="@+id/tvSelectedFile"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="មិនទាន់បានរើសវីដេអូទេ"
-            android:textSize="13sp"
             android:gravity="center"
-            android:layout_marginBottom="10dp"/>
-
-        <Button
-            android:id="@+id/btnPickFile"
-            android:layout_width="match_parent"
-            android:layout_height="wrap_content"
-            android:text="📄 ឬរើសឯកសារអត្ថបទ / SRT"
-            android:layout_marginBottom="10dp"/>
-
-        <EditText
-            android:id="@+id/etInputText"
-            android:layout_width="match_parent"
-            android:layout_height="90dp"
-            android:hint="វាយអត្ថបទបន្ថែម (បើមិនប្រើវីដេអូ)..."
-            android:gravity="top|start"
-            android:inputType="textMultiLine"
-            android:layout_marginBottom="10dp"/>
-
+            android:layout_marginBottom="8dp"/>
         <Button
             android:id="@+id/btnTranslate"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="១. ស្តាប់វីដេអូ &amp; បកប្រែបែបមានទឹកដម"
-            android:layout_marginBottom="10dp"/>
-
+            android:text="២. ស្តាប់វីដេអូ &amp; បកប្រែជាអក្សរខ្មែរ"
+            android:layout_marginBottom="8dp"/>
         <EditText
             android:id="@+id/etOutputText"
             android:layout_width="match_parent"
@@ -72,27 +47,23 @@
             android:hint="អត្ថបទបកប្រែភាសាខ្មែរតាមអារម្មណ៍តួអង្គ..."
             android:gravity="top|start"
             android:inputType="textMultiLine"
-            android:layout_marginBottom="10dp"/>
-
+            android:layout_marginBottom="8dp"/>
         <Button
-            android:id="@+id/btnGenerateVoice"
+            android:id="@+id/btnExportVideo"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="២. បង្កើតសំឡេង AI មានទឹកដម (Gemini Audio)"
-            android:layout_marginBottom="8dp"/>
-
+            android:text="៣. បង្កើតសំឡេងខ្មែរ &amp; ចេញជាវីដេអូ (.MP4)"
+            android:layout_marginBottom="6dp"/>
         <Button
-            android:id="@+id/btnPlayAudio"
+            android:id="@+id/btnPlayVideo"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
-            android:text="៣. ចាក់ស្តាប់សំឡេងដែលបង្កើតរួច (Play)"
-            android:layout_marginBottom="8dp"/>
-
+            android:text="៤. បើកមើលវីដេអូខ្មែរដែលផលិតរួច (Play Video)"
+            android:layout_marginBottom="6dp"/>
         <Button
             android:id="@+id/btnCopy"
             android:layout_width="match_parent"
             android:layout_height="wrap_content"
             android:text="ចម្លងអត្ថបទខ្មែរ (Copy)"/>
-
     </LinearLayout>
 </ScrollView>
