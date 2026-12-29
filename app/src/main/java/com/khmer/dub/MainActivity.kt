@@ -21,7 +21,7 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.min
 
-data class DubSegment(val index: Int, val time: String, val src: String, var kh: String, var audioFile: File? = null)
+data class DubSegment(val index: Int, val time: String, val src: String, var kh: String, var character: String = "FEMALE", var acting: String = "និយាយធម្មជាតិ", var audioFile: File? = null)
 
 class MainActivity : AppCompatActivity() {
 
@@ -126,51 +126,110 @@ class MainActivity : AppCompatActivity() {
 
     private fun apiHost(): String = "generativelanguage" + ".googleapis" + ".com"
 
-    private fun analyzeVideoToSegments(videoUri: Uri) {
+private fun analyzeVideoToSegments(videoUri: Uri) {
         Thread {
             try {
-                val wavBytes = extractRawAudioWav(videoUri)
-                val upConn = (URL("https://${apiHost()}/upload/v1beta/files?uploadType=media&key=$API_KEY").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"; setRequestProperty("X-Goog-Upload-Protocol", "raw"); setRequestProperty("Content-Type", "audio/wav"); doOutput = true
+                val videoBytes = contentResolver.openInputStream(videoUri)?.use { it.readBytes() } ?: return@Thread
+                val mimeType = contentResolver.getType(videoUri) ?: "video/mp4"
+                val upConn = (URL("https://\({apiHost()}/upload/v1beta/files?uploadType=media&key=\)API_KEY").openConnection() as HttpURLConnection).apply {
+                    requestMethod = "POST"; setRequestProperty("X-Goog-Upload-Protocol", "raw"); setRequestProperty("Content-Type", mimeType); doOutput = true
                 }
-                upConn.outputStream.use { it.write(wavBytes) }
-                val upCode = upConn.responseCode
-                val upRes = BufferedReader(InputStreamReader(if (upCode in 200..299) upConn.inputStream else upConn.errorStream)).readText()
-                if (upCode !in 200..299) { runOnUiThread { tvStatus.text = "Error Upload (\$upCode)" }; return@Thread }
-
+                upConn.outputStream.use { it.write(videoBytes) }
+                val upRes = BufferedReader(InputStreamReader(upConn.inputStream, "UTF-8")).readText()
                 val fileUri = JSONObject(upRes).getJSONObject("file").getString("uri")
-                val prompt = "សូមស្តាប់សំឡេងរឿងនេះ រួចបំបែកឃ្លានិយាយនីមួយៗជាទម្រង់ JSON Array តែប៉ុណ្ណោះ (កុំដាក់អក្សរក្រៅពី JSON) ដោយមាន key: \"time\" (ឧ. \"00:00:01 - 00:00:04\"), \"src\" (ពាក្យដើម), និង \"kh\" (បកប្រែជាខ្មែរមានទឹកដមរឿង ដាក់សញ្ញា ! ? ... ឱ្យត្រូវអារម្មណ៍តួអង្គ)។"
-                val parts = JSONArray().put(JSONObject().put("file_data", JSONObject().put("mime_type", "audio/wav").put("file_uri", fileUri))).put(JSONObject().put("text", prompt))
+
+                val prompt = "អ្នកគឺជាអ្នកដឹកនាំបញ្ចូលសំឡេងរឿងចិន-ខ្មែរអាជីព។ សូមមើលរូបភាព និងអក្សរចិន (Subtitle) នៅលើអេក្រង់វីដេអូនេះ រួចបំបែកជាឃ្លាៗតាមម៉ោងជាក់ស្តែង ហើយឆ្លើយជា JSON Array តែប៉ុណ្ណោះ៖\n" +
+                    "មាន key: \"time\" (ឧ. \"00:01 - 00:04\"), \"src\" (អក្សរចិនលើអេក្រង់), \"character\" (ជ្រើសរើសមួយ: MALE, FEMALE, CHILD, ELDER_MALE, ELDER_FEMALE), " +
+                    "\"acting\" (របៀបលើកដាក់ទឹកដមសំឡេងខ្លីៗជាភាសាខ្មែរតាមសាច់រឿង ឧ. និយាយខឹងសម្បា, និយាយយំអួលដើមក, និយាយខ្សឹបៗ), និង \"kh\" (បកប្រែជាភាសាខ្មែរនិយាយធម្មជាតិ ខ្លីៗទាន់រូបភាព មានដកឃ្លា និងសញ្ញា ! ? ...)។"
+
+                val parts = JSONArray().put(JSONObject().put("file_data", JSONObject().put("mime_type", mimeType).put("file_uri", fileUri))).put(JSONObject().put("text", prompt))
                 val payload = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", parts)))
 
-                val conn = (URL("https://${apiHost()}/v1beta/models/gemini-3.5-flash-lite:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
+                val conn = (URL("https://${apiHost()}/v1beta/models/gemini-2.5-flash:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"; setRequestProperty("Content-Type", "application/json; charset=UTF-8"); doOutput = true
                 }
                 OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payload.toString()) }
-                val code = conn.responseCode
-                val resStr = BufferedReader(InputStreamReader(if (code in 200..299) conn.inputStream else conn.errorStream, "UTF-8")).readText()
+                val codeRes = conn.responseCode
+                val resStr = BufferedReader(InputStreamReader(if (codeRes in 200..299) conn.inputStream else conn.errorStream, "UTF-8")).readText()
 
                 runOnUiThread {
-                    if (code in 200..299) {
+                    if (codeRes in 200..299) {
                         var raw = JSONObject(resStr).getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text").trim()
                         raw = raw.removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
                         val arr = JSONArray(raw)
                         segments.clear()
                         for (i in 0 until arr.length()) {
                             val o = arr.getJSONObject(i)
-                            segments.add(DubSegment(i + 1, o.optString("time", "00:00:00"), o.optString("src", ""), o.optString("kh", "")))
+                            segments.add(DubSegment(
+                                index = i + 1,
+                                time = o.optString("time", "00:00 - 00:03"),
+                                src = o.optString("src", ""),
+                                kh = o.optString("kh", ""),
+                                character = o.optString("character", "FEMALE"),
+                                acting = o.optString("acting", "និយាយធម្មជាតិ")
+                            ))
                         }
                         renderSegmentCards()
-                        tvStatus.text = "✅ បកប្រែបាន ${segments.size} ឃ្លា! ចុច Play ឬ 💾 MP4"
-                    } else tvStatus.text = "Error API ($code): $resStr"
+                        tvStatus.text = "✅ បកប្រែបាន ${segments.size} ឃ្លា! ចុច Play ឬ 🎬 MP4"
+                    } else tvStatus.text = "Error API ($codeRes): $resStr"
                 }
-            } catch (e: Exception) { runOnUiThread { tvStatus.text = "Error: ${e.message}" } }
+            } catch (e: Exception) {
+                runOnUiThread { tvStatus.text = "Error: ${e.message}" }
+            }
         }.start()
     }
+    private fun tuneCharacterPcm(pcm: ByteArray, character: String, targetDurationSec: Float): ByteArray {
+        val basePitch = when (character.uppercase()) {
+            "CHILD" -> 1.28f
+            "ELDER_MALE" -> 0.78f
+            "ELDER_FEMALE" -> 0.84f
+            else -> 1.0f
+        }
+        val origSamples = pcm.size / 2
+        if (origSamples <= 0) return pcm
+        val origDurationSec = origSamples / 24000f
+        var speed = basePitch
+        if (targetDurationSec > 0.5f && (origDurationSec / speed) > targetDurationSec) {
+            speed = (origDurationSec / targetDurationSec).coerceAtMost(1.45f)
+        }
+        val newSamples = (origSamples / speed).toInt().coerceAtLeast(1)
+        val out = ByteArray(newSamples * 2)
+        for (i in 0 until newSamples) {
+            val srcIdx = (i * speed).toInt().coerceIn(0, origSamples - 1) * 2
+            out[i * 2] = pcm[srcIdx]
+            out[i * 2 + 1] = pcm[srcIdx + 1]
+        }
+        return out
+    }
 
-    private fun fetchGeminiTtsPcm(text: String): ByteArray {
-        val prompt = "សូមអានបញ្ចូលសំឡេងរឿងភាសាខ្មែរខាងក្រោមនេះ ដោយបញ្ចេញទឹកដម និងមនោសញ្ចេតនាឱ្យរស់រវើកតាមសាច់រឿង៖\n\n$text"
-        val speechCfg = JSONObject().put("voiceConfig", JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", "Kore")))
+    private fun parseTimeRangeSec(timeStr: String): Pair<Float, Float> {
+        return try {
+            val parts = timeStr.split("-")
+            fun toSec(s: String): Float {
+                val t = s.trim().split(":")
+                return when (t.size) {
+                    2 -> t[0].toFloat() * 60f + t[1].toFloat()
+                    3 -> t[0].toFloat() * 3600f + t[1].toFloat() * 60f + t[2].toFloat()
+                    else -> 0f
+                }
+            }
+            val start = toSec(parts[0])
+            val end = if (parts.size > 1) toSec(parts[1]) else start + 3f
+            Pair(start, (end - start).coerceAtLeast(1f))
+        } catch (e: Exception) { Pair(0f, 3f) }
+    }
+
+    private fun fetchGeminiTtsPcm(text: String, character: String = "FEMALE", acting: String = "និយាយធម្មជាតិ", targetDurationSec: Float = 0f): ByteArray {
+        val voiceName = when (character.uppercase()) {
+            "MALE" -> "Puck"
+            "FEMALE" -> "Aoede"
+            "CHILD" -> "Leda"
+            "ELDER_MALE" -> "Charon"
+            "ELDER_FEMALE" -> "Kore"
+            else -> "Aoede"
+        }
+        val prompt = "អ្នកគឺជាតារាបញ្ចូលសំឡេងភាពយន្តខ្មែរ។ សូមសម្ដែងទឹកដមសំឡេងតាមការណែនាំនេះ៖ [$acting]។ អានឱ្យមានមនោសញ្ចេតនា លើកដាក់សំឡេងដូចមនុស្សពិត ហាមអានរឹងដូចម៉ាស៊ីន៖\n\n$text"
+        val speechCfg = JSONObject().put("voiceConfig", JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voiceName)))
         val genCfg = JSONObject().put("responseModalities", JSONArray().put("AUDIO")).put("speechConfig", speechCfg)
         val payload = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt))))).put("generationConfig", genCfg)
 
@@ -183,15 +242,17 @@ class MainActivity : AppCompatActivity() {
         var b64 = ""
         for (i in 0 until parts.length()) if (parts.getJSONObject(i).has("inlineData")) { b64 = parts.getJSONObject(i).getJSONObject("inlineData").getString("data"); break }
         val raw = Base64.decode(b64, Base64.DEFAULT)
-        return if (raw.size > 44 && raw[0] == 'R'.code.toByte()) raw.copyOfRange(44, raw.size) else raw
+        val pcm = if (raw.size > 44 && raw[0] == 'R'.code.toByte()) raw.copyOfRange(44, raw.size) else raw
+        return tuneCharacterPcm(pcm, character, targetDurationSec)
     }
 
     private fun playSingleSegment(seg: DubSegment) {
-        tvStatus.text = "⏳ កំពុងបង្កើតសំឡេងឃ្លាទី ${seg.index}..."
+        tvStatus.text = "⏳ កំពុងបង្កើតសំឡេងឃ្លាទី ${seg.index} (${seg.character})..."
         Thread {
             try {
                 if (seg.audioFile == null || !seg.audioFile!!.exists()) {
-                    val pcm = fetchGeminiTtsPcm(seg.kh)
+                    val (_, dur) = parseTimeRangeSec(seg.time)
+                    val pcm = fetchGeminiTtsPcm(seg.kh, seg.character, seg.acting, dur)
                     val wav = addWavHeader(pcm, 24000)
                     val f = File(cacheDir, "seg_${seg.index}.wav")
                     FileOutputStream(f).use { it.write(wav) }
@@ -209,69 +270,29 @@ class MainActivity : AppCompatActivity() {
     private fun exportFullVideo(videoUri: Uri) {
         Thread {
             try {
-                val fullScript = segments.joinToString("\n") { it.kh }
-                val khmerPcm = fetchGeminiTtsPcm(fullScript)
                 val bgmPcm = extractAudioPcm(videoUri, 24000, keepVoice = false)
-                val mixedPcm = mixPcmAudio(bgmPcm, khmerPcm)
-
+                val fullVoicePcm = ByteArray(bgmPcm.size)
+                for (seg in segments) {
+                    runOnUiThread { tvStatus.text = "🎙️ កំពុងបញ្ចូលសំឡេងឃ្លាទី ${seg.index}/${segments.size}..." }
+                    val (startSec, durSec) = parseTimeRangeSec(seg.time)
+                    val segPcm = fetchGeminiTtsPcm(seg.kh, seg.character, seg.acting, durSec)
+                    val startByte = ((startSec * 24000).toInt() * 2).coerceIn(0, fullVoicePcm.size)
+                    val copyLen = min(segPcm.size, fullVoicePcm.size - startByte)
+                    if (copyLen > 0) System.arraycopy(segPcm, 0, fullVoicePcm, startByte, copyLen)
+                }
+                val mixedPcm = mixPcmAudio(bgmPcm, fullVoicePcm)
                 val tempAac = File(cacheDir, "full_dub.m4a")
                 encodePcmToAac(mixedPcm, 24000, tempAac)
-
                 val outVideo = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "KhmerDub_Pro_${System.currentTimeMillis()}.mp4")
                 muxVideoAndAudio(videoUri, tempAac, outVideo)
-                previewVideoFile = outVideo
-
                 runOnUiThread {
-                    tvStatus.text = "🎉 រួចរាល់! Download/${outVideo.name}"
-                    Toast.makeText(this, "ផលិតវីដេអូខ្មែរជោគជ័យ! ចុច 'Preview (ខ្មែរ)' ដើម្បីមើល", Toast.LENGTH_LONG).show()
+                    previewVideoFile = outVideo
+                    tvStatus.text = "✅ រួចរាល់! រក្សាទុកនៅ Downloads/${outVideo.name}"
                 }
-            } catch (e: Exception) { runOnUiThread { tvStatus.text = "Error MP4: ${e.message}" } }
-        }.start()
-    }
-
-    private fun extractRawAudioWav(uri: Uri): ByteArray = addWavHeader(extractAudioPcm(uri, 16000, true), 16000)
-
-    private fun addWavHeader(pcm: ByteArray, rate: Int): ByteArray {
-        val b = ByteBuffer.allocate(44 + pcm.size).order(ByteOrder.LITTLE_ENDIAN)
-        b.put("RIFF".toByteArray()).putInt(36 + pcm.size).put("WAVE".toByteArray()).put("fmt ".toByteArray()).putInt(16).putShort(1).putShort(1)
-        b.putInt(rate).putInt(rate * 2).putShort(2).putShort(16).put("data".toByteArray()).putInt(pcm.size).put(pcm)
-        return b.array()
-    }
-
-    private fun extractAudioPcm(videoUri: Uri, targetRate: Int, keepVoice: Boolean): ByteArray {
-        val out = ByteArrayOutputStream(); val extractor = MediaExtractor()
-        try {
-            extractor.setDataSource(this, videoUri, null)
-            var track = -1; var format: MediaFormat? = null
-            for (i in 0 until extractor.trackCount) { val f = extractor.getTrackFormat(i); if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) { track = i; format = f; break } }
-            if (track < 0 || format == null) return ByteArray(0)
-            extractor.selectTrack(track)
-            val decoder = MediaCodec.createDecoderByType(format.getString(MediaFormat.KEY_MIME)!!); decoder.configure(format, null, null, 0); decoder.start()
-            val srcRate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE); val ch = format.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
-            val info = MediaCodec.BufferInfo(); var eos = false; val step = srcRate.toDouble() / targetRate.toDouble(); var pos = 0.0
-            while (!eos) {
-                val inIdx = decoder.dequeueInputBuffer(10000)
-                if (inIdx >= 0) {
-                    val s = extractor.readSampleData(decoder.getInputBuffer(inIdx)!!, 0)
-                    if (s < 0) { decoder.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); eos = true }
-                    else { decoder.queueInputBuffer(inIdx, 0, s, extractor.sampleTime, 0); extractor.advance() }
-                }
-                var outIdx = decoder.dequeueOutputBuffer(info, 10000)
-                while (outIdx >= 0) {
-                    val chunk = ByteArray(info.size); decoder.getOutputBuffer(outIdx)!!.get(chunk); decoder.releaseOutputBuffer(outIdx, false)
-                    val shorts = ShortArray(chunk.size / 2); ByteBuffer.wrap(chunk).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().get(shorts)
-                    val frames = shorts.size / ch
-                    while (pos.toInt() < frames) {
-                        val f = pos.toInt() * ch
-                        val sample = (if (keepVoice) shorts[f].toInt() else if (ch >= 2) ((shorts[f].toInt() - shorts[f + 1].toInt()) * 0.45).toInt() else (shorts[f].toInt() * 0.12).toInt()).coerceIn(-32768, 32767)
-                        out.write(sample and 0xff); out.write((sample shr 8) and 0xff); pos += step
-                    }
-                    pos -= frames; outIdx = decoder.dequeueOutputBuffer(info, 0)
-                }
+            } catch (e: Exception) {
+                runOnUiThread { tvStatus.text = "Export Error: ${e.message}" }
             }
-            decoder.stop(); decoder.release()
-        } catch (_: Exception) {} finally { extractor.release() }
-        return out.toByteArray()
+        }.start()
     }
 
     private fun mixPcmAudio(bgm: ByteArray, voice: ByteArray): ByteArray {
