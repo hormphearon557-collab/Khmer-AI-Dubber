@@ -23,6 +23,8 @@
             android:background="#251F42"
             android:paddingLeft="8dp"
             android:paddingRight="8dp"
+            android:paddingTop="2dp"
+            android:paddingBottom="2dp"
             android:layout_marginEnd="8dp"/>
         <TextView
             android:id="@+id/tvTime"
@@ -33,6 +35,7 @@
             android:textColor="#94A3B8"
             android:textSize="12sp"/>
         <TextView
+            android:id="@+id/tvBadge"
             android:layout_width="wrap_content"
             android:layout_height="wrap_content"
             android:text="● Ready"
@@ -57,14 +60,30 @@
         android:textColor="#FFFFFF"
         android:textSize="15sp"
         android:textStyle="bold"
-        android:layout_marginBottom="8dp"/>
+        android:layout_marginBottom="10dp"/>
 
-    <Button
-        android:id="@+id/btnSegEdit"
+    <LinearLayout
         android:layout_width="match_parent"
         android:layout_height="36dp"
-        android:text="✎ Edit (កែអត្ថបទខ្មែរ)"
-        android:textSize="12sp"
-        android:backgroundTint="#251F42"
-        android:textColor="#C4B5FD"/>
+        android:orientation="horizontal">
+        <Button
+            android:id="@+id/btnSegPlay"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:text="▶ Play"
+            android:textSize="12sp"
+            android:backgroundTint="#251F42"
+            android:textColor="#C4B5FD"
+            android:layout_marginEnd="6dp"/>
+        <Button
+            android:id="@+id/btnSegEdit"
+            android:layout_width="0dp"
+            android:layout_height="match_parent"
+            android:layout_weight="1"
+            android:text="✎ Edit"
+            android:textSize="12sp"
+            android:backgroundTint="#251F42"
+            android:textColor="#C4B5FD"/>
+    </LinearLayout>
 </LinearLayout>
