@@ -1,16 +1,16 @@
 package com.khmer.dub
 
+import android.app.Activity
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
-import android.net.Uri
+import android.content.Intent
 import android.os.Bundle
 import android.os.Environment
 import android.speech.tts.TextToSpeech
 import android.widget.Button
 import android.widget.EditText
 import android.widget.Toast
-import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import org.json.JSONArray
 import org.json.JSONObject
@@ -29,21 +29,7 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private lateinit var etOutputText: EditText
     private lateinit var tts: TextToSpeech
     private var isTtsReady = false
-
-    private val pickFileLauncher = registerForActivityResult(ActivityResultContracts.GetContent()) { uri: Uri? ->
-        uri?.let {
-            try {
-                val inputStream = contentResolver.openInputStream(it)
-                val reader = BufferedReader(InputStreamReader(inputStream))
-                val content = reader.readText()
-                reader.close()
-                etInputText.setText(content)
-                Toast.makeText(this, "បានបញ្ចូលឯកសារជោគជ័យ!", Toast.LENGTH_SHORT).show()
-            } catch (e: Exception) {
-                Toast.makeText(this, "មានបញ្ហាក្នុងការអានឯកសារ៖ ${e.message}", Toast.LENGTH_SHORT).show()
-            }
-        }
-    }
+    private val PICK_FILE_CODE = 1001
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -59,14 +45,15 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         val btnSaveAudio = findViewById<Button>(R.id.btnSaveAudio)
         val btnCopy = findViewById<Button>(R.id.btnCopy)
 
-        // រក្សាទុក API Key ទុកប្រើលើកក្រោយ
         val prefs = getSharedPreferences("KhmerDubPrefs", Context.MODE_PRIVATE)
         etApiKey.setText(prefs.getString("gemini_api_key", ""))
 
         tts = TextToSpeech(this, this)
 
         btnPickFile.setOnClickListener {
-            pickFileLauncher.launch("*/*")
+            val intent = Intent(Intent.ACTION_GET_CONTENT)
+            intent.type = "*/*"
+            startActivityForResult(Intent.createChooser(intent, "ជ្រើសរើសឯកសារ"), PICK_FILE_CODE)
         }
 
         btnTranslate.setOnClickListener {
@@ -94,7 +81,6 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
                 return@setOnClickListener
             }
             if (isTtsReady) {
-                // សម្អាតលេខកូដម៉ោង SRT មុនពេលអានសំឡេង
                 val cleanText = cleanSrtText(khmerText)
                 tts.speak(cleanText, TextToSpeech.QUEUE_FLUSH, null, "khmer_dub_utterance")
             } else {
@@ -134,6 +120,25 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
         }
     }
 
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode == PICK_FILE_CODE && resultCode == Activity.RESULT_OK) {
+            data?.data?.let { uri ->
+                try {
+                    val inputStream = contentResolver.openInputStream(uri)
+                    val reader = BufferedReader(InputStreamReader(inputStream))
+                    val content = reader.readText()
+                    reader.close()
+                    etInputText.setText(content)
+                    Toast.makeText(this, "បានបញ្ចូលឯកសារជោគជ័យ!", Toast.LENGTH_SHORT).show()
+                } catch (e: Exception) {
+                    Toast.makeText(this, "មានបញ្ហាក្នុងការអានឯកសារ៖ ${e.message}", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+    }
+
     private fun cleanSrtText(raw: String): String {
         return raw.lines().filter { line ->
             val trimmed = line.trim()
@@ -144,7 +149,9 @@ class MainActivity : AppCompatActivity(), TextToSpeech.OnInitListener {
     private fun translateWithGemini(apiKey: String, text: String) {
         Thread {
             try {
-                val url = URL("https://googleapis.com")
+                val host = "https://googleapis.com"
+                val path = "/v1beta/models/gemini-2.5-flash:generateContent?key=$apiKey"
+                val url = URL("https://$host$path")
                 val conn = url.openConnection() as HttpURLConnection
                 conn.requestMethod = "POST"
                 conn.setRequestProperty("Content-Type", "application/json; charset=UTF-8")
