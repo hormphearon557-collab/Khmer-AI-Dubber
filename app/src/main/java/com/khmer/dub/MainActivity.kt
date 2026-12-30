@@ -568,15 +568,53 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
             return f
         }
 
-        // Safe fallback: Google Translate Khmer TTS
+        // Safe fallback: Google Translate Khmer TTS with emotional pitch/rate variation
         val mp3Bytes = fetchGoogleKhmerTtsMp3(seg.kh)
         if (mp3Bytes.isNotEmpty()) {
-            val f = File(cacheDir, "seg_${seg.index}_v${slot}.mp3")
-            FileOutputStream(f).use { it.write(mp3Bytes) }
-            seg.audioFile = f
-            return f
+            val tmpMp3 = File(cacheDir, "seg_${seg.index}_v${slot}_raw.mp3")
+            FileOutputStream(tmpMp3).use { it.write(mp3Bytes) }
+            val tunedFile = try {
+                val rawPcm = decodeAudioToMonoPcm(tmpMp3, 24000)
+                if (rawPcm.isNotEmpty()) {
+                    val emotionalPcm = applyEmotionalFallbackPcm(rawPcm, seg.character, seg.acting, dur, profile)
+                    val wavFile = File(cacheDir, "seg_${seg.index}_v${slot}.wav")
+                    FileOutputStream(wavFile).use { it.write(addWavHeader(emotionalPcm, 24000)) }
+                    tmpMp3.delete()
+                    wavFile
+                } else {
+                    tmpMp3
+                }
+            } catch (_: Exception) {
+                tmpMp3
+            }
+            seg.audioFile = tunedFile
+            return tunedFile
         }
         return null
+    }
+
+    private fun applyEmotionalFallbackPcm(
+        pcm: ByteArray,
+        character: String,
+        acting: String,
+        targetDurationSec: Float,
+        voiceProfile: VoiceProfile?
+    ): ByteArray {
+        val act = acting.lowercase(Locale.ROOT)
+        val (emoPitch, emoSpeed) = when {
+            act.contains("ខឹង") || act.contains("angry") || act.contains("ស្រែក") -> 0.97f to 1.07f
+            act.contains("រំភើប") || act.contains("សប្បាយ") || act.contains("excited") || act.contains("happy") -> 1.05f to 1.06f
+            act.contains("យំ") || act.contains("សោកសៅ") || act.contains("sad") || act.contains("អួល") -> 0.95f to 0.91f
+            act.contains("ខ្សឹប") || act.contains("whisper") || act.contains("ស្រទន់") -> 0.98f to 0.93f
+            else -> 1.0f to 1.0f
+        }
+        val baseProfile = voiceProfile?.let {
+            it.copy(
+                pitchFactor = (it.pitchFactor * emoPitch).coerceIn(0.82f, 1.25f),
+                speedFactor = (it.speedFactor * emoSpeed).coerceIn(0.85f, 1.20f)
+            )
+        }
+        return tuneCharacterPcm(pcm, character, targetDurationSec, baseProfile)
     }
 
     private fun playAudioFile(file: File, statusOnStart: String, onDone: (() -> Unit)? = null) {
