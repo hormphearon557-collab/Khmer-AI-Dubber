@@ -1,5 +1,5 @@
 plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
-def vCode = project.hasProperty('versionCode') ? project.property('versionCode').toInteger() : 23
+def vCode = project.hasProperty('versionCode') ? project.property('versionCode').toInteger() : 24
 def vName = project.hasProperty('versionName') ? project.property('versionName').toString() : "2.0.0"
 def ksFile = System.getenv("KEYSTORE_FILE")
 def hasPersistentKs = ksFile != null && !ksFile.trim().isEmpty() && file(ksFile.trim()).exists()
