@@ -51,10 +51,20 @@ class MainActivity : AppCompatActivity() {
         btnTabOriginal = findViewById(R.id.btnTabOriginal)
         btnTabPreview = findViewById(R.id.btnTabPreview)
 
-        videoView.setOnClickListener { if (videoView.isPlaying) videoView.pause() else videoView.start() }
+        videoView.setOnErrorListener { _, _, _ ->
+            safeStatus("⚠️ មិនអាចចាក់វីដេអូនេះបានទេ")
+            true
+        }
+        videoView.setOnClickListener {
+            try { if (videoView.isPlaying) videoView.pause() else videoView.start() } catch (_: Exception) {}
+        }
 
         findViewById<Button>(R.id.btnPickVideo).setOnClickListener {
-            startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).apply { type = "video/*" }, 1002)
+            try {
+                startActivityForResult(Intent(Intent.ACTION_GET_CONTENT).apply { type = "video/*" }, 1002)
+            } catch (e: Exception) {
+                safeStatus("Error opening picker: ${e.message}")
+            }
         }
 
         findViewById<Button>(R.id.btnTranslate).setOnClickListener {
@@ -71,32 +81,41 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnTabOriginal.setOnClickListener {
-            isPreviewMode = false
-            btnTabOriginal.setBackgroundColor(Color.parseColor("#6D28D9"))
-            btnTabPreview.setBackgroundColor(Color.parseColor("#161326"))
-            originalVideoUri?.let { videoView.setVideoURI(it); videoView.start() }
+            try {
+                isPreviewMode = false
+                btnTabOriginal.setBackgroundColor(Color.parseColor("#6D28D9"))
+                btnTabPreview.setBackgroundColor(Color.parseColor("#161326"))
+                originalVideoUri?.let { videoView.setVideoURI(it); videoView.start() }
+            } catch (_: Exception) {}
         }
 
         btnTabPreview.setOnClickListener {
-            val f = previewVideoFile ?: return@setOnClickListener Toast.makeText(this, "សូមចុច '💾 MP4' ដើម្បីផលិតវីដេអូខ្មែរជាមុនសិន!", Toast.LENGTH_SHORT).show()
-            isPreviewMode = true
-            btnTabPreview.setBackgroundColor(Color.parseColor("#6D28D9"))
-            btnTabOriginal.setBackgroundColor(Color.parseColor("#161326"))
-            videoView.setVideoPath(f.absolutePath); videoView.start()
+            try {
+                val f = previewVideoFile ?: return@setOnClickListener Toast.makeText(this, "សូមចុច '💾 MP4' ដើម្បីផលិតវីដេអូខ្មែរជាមុនសិន!", Toast.LENGTH_SHORT).show()
+                if (!f.exists()) return@setOnClickListener Toast.makeText(this, "រកមិនឃើញឯកសារ MP4 ទេ!", Toast.LENGTH_SHORT).show()
+                isPreviewMode = true
+                btnTabPreview.setBackgroundColor(Color.parseColor("#6D28D9"))
+                btnTabOriginal.setBackgroundColor(Color.parseColor("#161326"))
+                videoView.setVideoPath(f.absolutePath); videoView.start()
+            } catch (_: Exception) {}
         }
 
-        checkForUpdates()
+        try { checkForUpdates() } catch (_: Exception) {}
     }
 
     @Deprecated("Deprecated in Java")
     override fun onActivityResult(req: Int, res: Int, data: Intent?) {
         super.onActivityResult(req, res, data)
-        if (req == 1002 && res == Activity.RESULT_OK && data?.data != null) {
-            originalVideoUri = data.data!!
-            previewVideoFile = null
-            videoView.setVideoURI(originalVideoUri)
-            videoView.start()
-            tvStatus.text = "✅ បានបញ្ចូលវីដេអូ! ចុច '✨ បកប្រែ' ដើម្បីបំបែកឃ្លា"
+        try {
+            if (req == 1002 && res == Activity.RESULT_OK && data?.data != null) {
+                originalVideoUri = data.data!!
+                previewVideoFile = null
+                videoView.setVideoURI(originalVideoUri)
+                videoView.start()
+                tvStatus.text = "✅ បានបញ្ចូលវីដេអូ! ចុច '✨ បកប្រែ' ដើម្បីបំបែកឃ្លា"
+            }
+        } catch (e: Exception) {
+            safeStatus("Error loading video: ${e.message}")
         }
     }
 
@@ -159,25 +178,39 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                 val resStr = BufferedReader(InputStreamReader(if (codeRes in 200..299) conn.inputStream else conn.errorStream, "UTF-8")).readText()
 
                 runOnUiThread {
-                    if (codeRes in 200..299) {
-                        var raw = JSONObject(resStr).getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts").getJSONObject(0).getString("text").trim()
-                        raw = raw.removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-                        val arr = JSONArray(raw)
-                        segments.clear()
-                        for (i in 0 until arr.length()) {
-                            val o = arr.getJSONObject(i)
-                            segments.add(DubSegment(
-                                index = i + 1,
-                                time = o.optString("time", "00:00 - 00:03"),
-                                src = o.optString("src", ""),
-                                kh = o.optString("kh", ""),
-                                character = o.optString("character", "FEMALE"),
-                                acting = o.optString("acting", "និយាយធម្មជាតិ")
-                            ))
-                        }
-                        renderSegmentCards()
-                        tvStatus.text = "✅ បកប្រែបាន ${segments.size} ឃ្លា! ចុច Play ឬ 🎬 MP4"
-                    } else tvStatus.text = "Error API ($codeRes): $resStr"
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    try {
+                        if (codeRes in 200..299) {
+                            val root = JSONObject(resStr)
+                            val candidate = root.optJSONArray("candidates")?.optJSONObject(0)
+                            val contentObj = candidate?.optJSONObject("content")
+                            val firstPart = contentObj?.optJSONArray("parts")?.optJSONObject(0)
+                            var raw = firstPart?.optString("text", "")?.trim() ?: ""
+                            if (raw.isEmpty()) {
+                                val reason = candidate?.optString("finishReason", "EMPTY") ?: "NO_CANDIDATE"
+                                tvStatus.text = "API មិនមានអត្ថបទឆ្លើយតប ($reason)"
+                                return@runOnUiThread
+                            }
+                            raw = raw.removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+                            val arr = JSONArray(raw)
+                            segments.clear()
+                            for (i in 0 until arr.length()) {
+                                val o = arr.optJSONObject(i) ?: continue
+                                segments.add(DubSegment(
+                                    index = i + 1,
+                                    time = o.optString("time", "00:00 - 00:03"),
+                                    src = o.optString("src", ""),
+                                    kh = o.optString("kh", ""),
+                                    character = o.optString("character", "FEMALE"),
+                                    acting = o.optString("acting", "និយាយធម្មជាតិ")
+                                ))
+                            }
+                            renderSegmentCards()
+                            tvStatus.text = "✅ បកប្រែបាន ${segments.size} ឃ្លា! ចុច Play ឬ 🎬 MP4"
+                        } else tvStatus.text = "Error API ($codeRes): $resStr"
+                    } catch (e: Exception) {
+                        tvStatus.text = "Error parse JSON: ${e.message}"
+                    }
                 }
             } catch (e: Exception) {
                 runOnUiThread { tvStatus.text = "Error: ${e.message}" }
@@ -225,31 +258,66 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
         } catch (e: Exception) { Pair(0f, 3f) }
     }
 
-    private fun fetchGeminiTtsPcm(text: String, character: String = "FEMALE", acting: String = "និយាយធម្មជាតិ", targetDurationSec: Float = 0f): ByteArray {
-        val voiceName = when (character.uppercase()) {
-            "MALE" -> "Puck"
-            "FEMALE" -> "Aoede"
-            "CHILD" -> "Leda"
-            "ELDER_MALE" -> "Charon"
-            "ELDER_FEMALE" -> "Kore"
-            else -> "Aoede"
+    private fun safeStatus(msg: String) {
+        runOnUiThread {
+            if (!isFinishing && !isDestroyed) {
+                try { tvStatus.text = msg } catch (_: Exception) {}
+            }
         }
-        val prompt = "អ្នកគឺជាតារាបញ្ចូលសំឡេងភាពយន្តខ្មែរ។ សូមសម្ដែងទឹកដមសំឡេងតាមការណែនាំនេះ៖ [$acting]។ អានឱ្យមានមនោសញ្ចេតនា លើកដាក់សំឡេងដូចមនុស្សពិត ហាមអានរឹងដូចម៉ាស៊ីន៖\n\n$text"
-        val speechCfg = JSONObject().put("voiceConfig", JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voiceName)))
-        val genCfg = JSONObject().put("responseModalities", JSONArray().put("AUDIO")).put("speechConfig", speechCfg)
-        val payload = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", "$prompt" as Any))))).put("generationConfig", genCfg)
+    }
 
-        val conn = (URL("https://${apiHost()}/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
-            requestMethod = "POST"; setRequestProperty("Content-Type", "application/json; charset=UTF-8"); doOutput = true
+    private fun fetchGeminiTtsPcm(text: String, character: String = "FEMALE", acting: String = "និយាយធម្មជាតិ", targetDurationSec: Float = 0f): ByteArray {
+        if (text.isBlank()) return ByteArray(0)
+        return try {
+            val voiceName = when (character.uppercase()) {
+                "MALE" -> "Puck"
+                "FEMALE" -> "Aoede"
+                "CHILD" -> "Leda"
+                "ELDER_MALE" -> "Charon"
+                "ELDER_FEMALE" -> "Kore"
+                else -> "Aoede"
+            }
+            val prompt = "អ្នកគឺជាតារាបញ្ចូលសំឡេងភាពយន្តខ្មែរ។ សូមសម្ដែងទឹកដមសំឡេងតាមការណែនាំនេះ៖ [$acting]។ អានឱ្យមានមនោសញ្ចេតនា លើកដាក់សំឡេងដូចមនុស្សពិត ហាមអានរឹងដូចម៉ាស៊ីន៖\n\n$text"
+            val speechCfg = JSONObject().put("voiceConfig", JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voiceName)))
+            val genCfg = JSONObject().put("responseModalities", JSONArray().put("AUDIO")).put("speechConfig", speechCfg)
+            val payload = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", "$prompt" as Any))))).put("generationConfig", genCfg)
+
+            val conn = (URL("https://${apiHost()}/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                connectTimeout = 15000
+                readTimeout = 60000
+                doOutput = true
+            }
+            OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payload.toString()) }
+            val code = conn.responseCode
+            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+            val resStr = stream?.let { BufferedReader(InputStreamReader(it, "UTF-8")).use { r -> r.readText() } } ?: ""
+            conn.disconnect()
+            if (code !in 200..299 || resStr.isBlank()) return ByteArray(0)
+
+            val root = JSONObject(resStr)
+            val candidate = root.optJSONArray("candidates")?.optJSONObject(0) ?: return ByteArray(0)
+            val contentObj = candidate.optJSONObject("content") ?: return ByteArray(0)
+            val parts = contentObj.optJSONArray("parts") ?: return ByteArray(0)
+
+            var b64 = ""
+            for (i in 0 until parts.length()) {
+                val part = parts.optJSONObject(i) ?: continue
+                val inlineData = part.optJSONObject("inlineData")
+                if (inlineData != null) {
+                    b64 = inlineData.optString("data", "")
+                    if (b64.isNotEmpty()) break
+                }
+            }
+            if (b64.isEmpty()) return ByteArray(0)
+            val raw = Base64.decode(b64, Base64.DEFAULT)
+            if (raw.isEmpty()) return ByteArray(0)
+            val pcm = if (raw.size > 44 && raw[0] == 'R'.code.toByte()) raw.copyOfRange(44, raw.size) else raw
+            tuneCharacterPcm(pcm, character, targetDurationSec)
+        } catch (_: Exception) {
+            ByteArray(0)
         }
-        OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payload.toString()) }
-        val resStr = BufferedReader(InputStreamReader(conn.inputStream, "UTF-8")).readText()
-        val parts = JSONObject(resStr).getJSONArray("candidates").getJSONObject(0).getJSONObject("content").getJSONArray("parts")
-        var b64 = ""
-        for (i in 0 until parts.length()) if (parts.getJSONObject(i).has("inlineData")) { b64 = parts.getJSONObject(i).getJSONObject("inlineData").getString("data"); break }
-        val raw = Base64.decode(b64, Base64.DEFAULT)
-        val pcm = if (raw.size > 44 && raw[0] == 'R'.code.toByte()) raw.copyOfRange(44, raw.size) else raw
-        return tuneCharacterPcm(pcm, character, targetDurationSec)
     }
 
     private fun playSingleSegment(seg: DubSegment) {
@@ -259,44 +327,103 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                 if (seg.audioFile == null || !seg.audioFile!!.exists()) {
                     val (_, dur) = parseTimeRangeSec(seg.time)
                     val pcm = fetchGeminiTtsPcm(seg.kh, seg.character, seg.acting, dur)
+                    if (pcm.isEmpty()) {
+                        safeStatus("⚠️ មិនអាចបង្កើតសំឡេងឃ្លាទី ${seg.index} បានទេ")
+                        return@Thread
+                    }
                     val wav = addWavHeader(pcm, 24000)
                     val f = File(cacheDir, "seg_${seg.index}.wav")
                     FileOutputStream(f).use { it.write(wav) }
                     seg.audioFile = f
                 }
                 runOnUiThread {
-                    tvStatus.text = "▶ កំពុងចាក់ឃ្លាទី ${seg.index}"
-                    mediaPlayer?.release()
-                    mediaPlayer = MediaPlayer().apply { setDataSource(seg.audioFile!!.absolutePath); prepare(); start() }
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    try {
+                        tvStatus.text = "▶ កំពុងចាក់ឃ្លាទី ${seg.index}"
+                        mediaPlayer?.release()
+                        mediaPlayer = MediaPlayer().apply {
+                            setDataSource(seg.audioFile!!.absolutePath)
+                            setOnCompletionListener { tvStatus.text = "✅ ចាក់ចប់ឃ្លាទី ${seg.index}" }
+                            setOnErrorListener { _, _, _ ->
+                                tvStatus.text = "⚠️ Error ចាក់សំឡេងឃ្លាទី ${seg.index}"
+                                true
+                            }
+                            prepare()
+                            start()
+                        }
+                    } catch (e: Exception) {
+                        tvStatus.text = "Error ចាក់សំឡេង: ${e.message}"
+                    }
                 }
-            } catch (e: Exception) { runOnUiThread { tvStatus.text = "Error សំឡេង: ${e.message}" } }
+            } catch (e: Exception) { safeStatus("Error សំឡេង: ${e.message}") }
         }.start()
     }
 
     private fun exportFullVideo(videoUri: Uri) {
         Thread {
             try {
-                val bgmPcm = extractAudioPcm(videoUri, 24000, keepVoice = false)
-                val fullVoicePcm = ByteArray(bgmPcm.size)
+                val bgmPcm = try { extractAudioPcm(videoUri, 24000, keepVoice = false) } catch (_: Exception) { ByteArray(0) }
+                val maxEndSec = segments.maxOfOrNull {
+                    val (s, d) = parseTimeRangeSec(it.time)
+                    s + d
+                } ?: 5f
+                val voiceBufferSize = maxOf(bgmPcm.size, ((maxEndSec + 1f) * 24000f).toInt() * 2)
+                val fullVoicePcm = ByteArray(voiceBufferSize)
+                var generatedCount = 0
+
                 for (seg in segments) {
-                    runOnUiThread { tvStatus.text = "🎙️ កំពុងបញ្ចូលសំឡេងឃ្លាទី ${seg.index}/${segments.size}..." }
+                    safeStatus("🎙️ កំពុងបញ្ចូលសំឡេងឃ្លាទី ${seg.index}/${segments.size}...")
                     val (startSec, durSec) = parseTimeRangeSec(seg.time)
-                    val segPcm = fetchGeminiTtsPcm(seg.kh, seg.character, seg.acting, durSec)
-                    val startByte = ((startSec * 24000).toInt() * 2).coerceIn(0, fullVoicePcm.size)
-                    val copyLen = minOf(segPcm.size, fullVoicePcm.size - startByte)
-                    if (copyLen > 0) System.arraycopy(segPcm, 0, fullVoicePcm, startByte, copyLen)
+                    val cachedFile = seg.audioFile
+                    val segPcm = if (cachedFile != null && cachedFile.exists() && cachedFile.length() > 44) {
+                        try {
+                            val raw = cachedFile.readBytes()
+                            if (raw.size > 44 && raw[0] == 'R'.code.toByte()) raw.copyOfRange(44, raw.size) else raw
+                        } catch (_: Exception) {
+                            fetchGeminiTtsPcm(seg.kh, seg.character, seg.acting, durSec)
+                        }
+                    } else {
+                        fetchGeminiTtsPcm(seg.kh, seg.character, seg.acting, durSec)
+                    }
+                    if (segPcm.isNotEmpty()) {
+                        generatedCount++
+                        val startByte = ((startSec * 24000).toInt() * 2).coerceIn(0, fullVoicePcm.size)
+                        val copyLen = minOf(segPcm.size, fullVoicePcm.size - startByte)
+                        if (copyLen > 0) System.arraycopy(segPcm, 0, fullVoicePcm, startByte, copyLen)
+                    }
                 }
+
+                safeStatus("⏳ កំពុងផ្គុំសំឡេង & រូបភាពជា MP4...")
                 val mixedPcm = mixPcmAudio(bgmPcm, fullVoicePcm)
                 val tempAac = File(cacheDir, "full_dub.m4a")
                 encodePcmToAac(mixedPcm, 24000, tempAac)
-                val outVideo = File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "KhmerDub_Pro_${System.currentTimeMillis()}.mp4")
-                muxVideoAndAudio(videoUri, tempAac, outVideo)
+
+                val fileName = "KhmerDub_Pro_${System.currentTimeMillis()}.mp4"
+                val outVideo = try {
+                    val pubDir = Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS)
+                    if (!pubDir.exists()) pubDir.mkdirs()
+                    val candidate = File(pubDir, fileName)
+                    muxVideoAndAudio(videoUri, tempAac, candidate)
+                    candidate
+                } catch (_: Exception) {
+                    val fallbackDir = getExternalFilesDir(Environment.DIRECTORY_DOWNLOADS) ?: cacheDir
+                    if (!fallbackDir.exists()) fallbackDir.mkdirs()
+                    val fallbackFile = File(fallbackDir, fileName)
+                    muxVideoAndAudio(videoUri, tempAac, fallbackFile)
+                    fallbackFile
+                }
+
                 runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
                     previewVideoFile = outVideo
-                    tvStatus.text = "✅ រួចរាល់! រក្សាទុកនៅ Downloads/${outVideo.name}"
+                    tvStatus.text = if (generatedCount == segments.size) {
+                        "✅ រួចរាល់! រក្សាទុកនៅ ${outVideo.name}"
+                    } else {
+                        "✅ រួចរាល់ ($generatedCount/${segments.size} ឃ្លាមានសំឡេង) — ${outVideo.name}"
+                    }
                 }
             } catch (e: Exception) {
-                runOnUiThread { tvStatus.text = "Export Error: ${e.message}" }
+                safeStatus("Export Error: ${e.message}")
             }
         }.start()
     }
@@ -422,7 +549,11 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
     private fun downloadAndInstallApk(initialUrl: String) {
         if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
             Toast.makeText(this, "Please allow installing unknown apps, then tap Update Now again.", Toast.LENGTH_LONG).show()
-            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+            try {
+                startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+            } catch (e: Exception) {
+                safeStatus("Unable to open install permission settings: ${e.message}")
+            }
             return
         }
         tvStatus.text = "⏳ កំពុងទាញយកកំណែថ្មី..."
@@ -481,20 +612,29 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                 conn.disconnect()
 
                 runOnUiThread {
-                    tvStatus.text = "✅ ទាញយករួចរាល់! កំពុងបើកការដំឡើង..."
-                    val apkUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
-                    val installIntent = Intent(Intent.ACTION_VIEW).apply {
-                        setDataAndType(apkUri, "application/vnd.android.package-archive")
-                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
-                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    try {
+                        tvStatus.text = "✅ ទាញយករួចរាល់! កំពុងបើកការដំឡើង..."
+                        val apkUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+                        val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                            setDataAndType(apkUri, "application/vnd.android.package-archive")
+                            addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                        }
+                        startActivity(installIntent)
+                    } catch (e: Exception) {
+                        tvStatus.text = "Install Error: ${e.message}"
                     }
-                    startActivity(installIntent)
                 }
             } catch (e: Exception) {
-                runOnUiThread { tvStatus.text = "Update Error: ${e.message}" }
+                safeStatus("Update Error: ${e.message}")
             }
         }.start()
     }
 
-    override fun onDestroy() { mediaPlayer?.release(); super.onDestroy() }
+    override fun onDestroy() {
+        try { mediaPlayer?.release() } catch (_: Exception) {}
+        mediaPlayer = null
+        super.onDestroy()
+    }
 }

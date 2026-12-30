@@ -20,11 +20,16 @@ android {
     }
     buildTypes {
         debug {
+            minifyEnabled false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             if (hasPersistentKs) {
                 signingConfig signingConfigs.persistent
             }
         }
         release {
+            minifyEnabled true
+            shrinkResources false
+            proguardFiles getDefaultProguardFile('proguard-android-optimize.txt'), 'proguard-rules.pro'
             if (hasPersistentKs) {
                 signingConfig signingConfigs.persistent
             }
