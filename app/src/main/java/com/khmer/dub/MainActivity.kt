@@ -30,7 +30,16 @@ import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.min
 
-data class DubSegment(val index: Int, val time: String, val src: String, var kh: String, var character: String = "FEMALE", var acting: String = "និយាយធម្មជាតិ", var audioFile: File? = null)
+data class DubSegment(
+    val index: Int,
+    val time: String,
+    val src: String,
+    var kh: String,
+    var character: String = "FEMALE",
+    var acting: String = "និយាយធម្មជាតិ",
+    var vocalDelivery: String = "",
+    var audioFile: File? = null
+)
 
 data class VoiceProfile(
     val slot: Int,
@@ -276,6 +285,50 @@ class MainActivity : AppCompatActivity() {
 
     private fun apiHost(): String = "generativelanguage" + ".googleapis" + ".com"
 
+    private fun parseOrRepairJsonArray(raw: String): JSONArray {
+        val trimmed = raw.trim()
+        val arrStart = trimmed.indexOf('[')
+        val clean = if (arrStart >= 0) trimmed.substring(arrStart) else trimmed
+        try {
+            return JSONArray(clean)
+        } catch (origEx: Exception) {
+            var inString = false
+            var escaped = false
+            var braceDepth = 0
+            var lastCompleteObjEnd = -1
+            for (i in clean.indices) {
+                val c = clean[i]
+                if (escaped) {
+                    escaped = false
+                    continue
+                }
+                if (c == '\\' && inString) {
+                    escaped = true
+                    continue
+                }
+                if (c == '"') {
+                    inString = !inString
+                    continue
+                }
+                if (!inString) {
+                    if (c == '{') {
+                        braceDepth++
+                    } else if (c == '}' && braceDepth > 0) {
+                        braceDepth--
+                        if (braceDepth == 0) {
+                            lastCompleteObjEnd = i
+                        }
+                    }
+                }
+            }
+            if (lastCompleteObjEnd > 0) {
+                val repaired = clean.substring(0, lastCompleteObjEnd + 1).trimEnd(',', ' ', '\n', '\r', '\t') + "]"
+                return JSONArray(repaired)
+            }
+            throw origEx
+        }
+    }
+
 private fun analyzeVideoToSegments(videoUri: Uri) {
         Thread {
             try {
@@ -292,14 +345,21 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                 val voiceStyleHint = if (activeProfile != null) {
                     "\nសម្គាល់ទម្រង់សំឡេងដែលបានជ្រើសរើស (${activeProfile.label}): ${activeProfile.toneStyle}។ សូមប្រើពាក្យសម្ដី និង acting ឱ្យចូលតួ និងស៊ីអារម្មណ៍នឹងទឹកដមសំឡេងនេះ។"
                 } else ""
-                val prompt = "អ្នកគឺជាអ្នកដឹកនាំបញ្ចូលសំឡេងរឿងចិន-ខ្មែរអាជីព។ សូមមើលរូបភាព និងអក្សរចិន (Subtitle) នៅលើអេក្រង់វីដេអូនេះ រួចបំបែកជាឃ្លាៗតាមម៉ោងជាក់ស្តែង ហើយឆ្លើយជា JSON Array តែប៉ុណ្ណោះ៖\n" +
+                val prompt = "អ្នកគឺជាអ្នកដឹកនាំបញ្ចូលសំឡេងរឿងចិន-ខ្មែរអាជីព។ សូមមើលរូបភាព ស្តាប់សំឡេងដើម និងអានអក្សរចិន (Subtitle) នៅលើអេក្រង់វីដេអូនេះ រួចបំបែកជាឃ្លាៗតាមម៉ោងជាក់ស្តែង ហើយឆ្លើយជា JSON Array តែប៉ុណ្ណោះ៖\n" +
                     "មាន key: \"time\" (ឧ. \"00:01 - 00:04\"), \"src\" (អក្សរចិនលើអេក្រង់), \"character\" (ជ្រើសរើសមួយ: MALE, FEMALE, CHILD, ELDER_MALE, ELDER_FEMALE), " +
-                    "\"acting\" (របៀបលើកដាក់ទឹកដមសំឡេងខ្លីៗជាភាសាខ្មែរតាមសាច់រឿង ឧ. និយាយខឹងសម្បា, និយាយយំអួលដើមក, និយាយខ្សឹបៗ), និង \"kh\" (បកប្រែជាភាសាខ្មែរនិយាយធម្មជាតិ ខ្លីៗទាន់រូបភាព មានដកឃ្លា និងសញ្ញា ! ? ...)។" + voiceStyleHint
+                    "\"acting\" (របៀបលើកដាក់ទឹកដមសំឡេងខ្លីៗជាភាសាខ្មែរតាមសាច់រឿង ឧ. និយាយខឹងសម្បា, និយាយយំអួលដើមក, និយាយខ្សឹបៗ), " +
+                    "\"vocal_delivery\" (វិភាគសំឡេងដើមក្នុងវីដេអូឱ្យលម្អិតជាភាសាអង់គ្លេសសម្រាប់ Voice Actor: pitch contour, speaking speed, emotional intensity, pauses, and tone e.g. whispering softly with shaky breath, excited high-pitched rush, angry sharp drop, crying tremble, gentle warm cadence), " +
+                    "និង \"kh\" (បកប្រែជាភាសាខ្មែរនិយាយធម្មជាតិ ខ្លីៗទាន់រូបភាព មានដកឃ្លា និងសញ្ញា ! ? ...)។" + voiceStyleHint
                 val fd = JSONObject(); fd.put("mime_type", mimeType as Any); fd.put("file_uri", fileUri as Any)
                 val p1 = JSONObject(); p1.put("file_data", fd as Any)
                 val p2 = JSONObject(); p2.put("text", prompt as Any)
                 val parts = JSONArray(); parts.put(p1); parts.put(p2)
-                val payload = JSONObject(); payload.put("contents", JSONArray().put(JSONObject().put("parts", parts as Any)))
+                val genConfig = JSONObject()
+                    .put("maxOutputTokens", 8192)
+                    .put("responseMimeType", "application/json")
+                val payload = JSONObject()
+                    .put("contents", JSONArray().put(JSONObject().put("parts", parts as Any)))
+                    .put("generationConfig", genConfig)
                 val conn = (URL("https://${apiHost()}/v1beta/models/gemini-3.5-flash-lite:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"; setRequestProperty("Content-Type", "application/json; charset=UTF-8"); doOutput = true
                 }
@@ -322,7 +382,7 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                                 return@runOnUiThread
                             }
                             raw = raw.removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-                            val arr = JSONArray(raw)
+                            val arr = parseOrRepairJsonArray(raw)
                             segments.clear()
                             for (i in 0 until arr.length()) {
                                 val o = arr.optJSONObject(i) ?: continue
@@ -332,7 +392,8 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                                     src = o.optString("src", ""),
                                     kh = o.optString("kh", ""),
                                     character = o.optString("character", "FEMALE"),
-                                    acting = o.optString("acting", "និយាយធម្មជាតិ")
+                                    acting = o.optString("acting", "និយាយធម្មជាតិ"),
+                                    vocalDelivery = o.optString("vocal_delivery", "")
                                 ))
                             }
                             renderSegmentCards()
@@ -405,6 +466,7 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
         text: String,
         character: String = "FEMALE",
         acting: String = "និយាយធម្មជាតិ",
+        vocalDelivery: String = "",
         targetDurationSec: Float = 0f,
         voiceProfile: VoiceProfile? = null
     ): ByteArray {
@@ -419,16 +481,23 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                 else -> "Kore"
             }
             val styleDesc = voiceProfile?.toneStyle ?: "និយាយធម្មជាតិ ដូចមនុស្សពិត"
+            val isAiMimic = voiceProfile?.slot == 1
+            val sysText = if (isAiMimic) {
+                "អ្នកគឺជាតារាបញ្ចូលសំឡេងភាពយន្តខ្មែរអាជីព។ ទម្រង់សំឡេងគោល៖ [$styleDesc]។ " +
+                    "សូមត្រាប់តាមសំឡេងដើមក្នុងវីដេអូ (mimic the original actor's exact pitch contour, speaking speed, emotional intensity, pauses, and inflection) " +
+                    "ខណៈពេលនិយាយភាសាខ្មែរធម្មជាតិ មានការដកដង្ហើមធម្មជាតិ និងចូលតួបំផុត ហាមអានរឹងដូចម៉ាស៊ីន។"
+            } else {
+                "អ្នកគឺជាតារាបញ្ចូលសំឡេងភាពយន្តខ្មែរអាជីព។ ទម្រង់សំឡេងគោល៖ [$styleDesc]។ " +
+                    "សូមសម្ដែងឱ្យចូលតួ និងស៊ីអារម្មណ៍បំផុត (excited, angry, sad, casual) មានការដកដង្ហើមធម្មជាតិ និងការលើកដាក់ទឹកដមសំឡេងដូចមនុស្សពិត ហាមអានរឹងដូចម៉ាស៊ីន។"
+            }
             val sysInst = JSONObject().put(
                 "parts",
-                JSONArray().put(
-                    JSONObject().put(
-                        "text",
-                        "អ្នកគឺជាតារាបញ្ចូលសំឡេងភាពយន្តខ្មែរអាជីព។ ទម្រង់សំឡេងគោល៖ [$styleDesc]។ សូមសម្ដែងឱ្យចូលតួ និងស៊ីអារម្មណ៍បំផុត (excited, angry, sad, casual) មានការដកដង្ហើមធម្មជាតិ និងការលើកដាក់ទឹកដមសំឡេងដូចមនុស្សពិត ហាមអានរឹងដូចម៉ាស៊ីន។" as Any
-                    )
-                )
+                JSONArray().put(JSONObject().put("text", sysText as Any))
             )
-            val prompt = "ការណែនាំអារម្មណ៍ (Acting): [$acting]\nអត្ថបទខ្មែរត្រូវបញ្ចូលសំឡេង៖\n$text"
+            val deliveryCue = if (isAiMimic && vocalDelivery.isNotBlank()) {
+                "\nOriginal Video Vocal Delivery to Mimic: [$vocalDelivery]"
+            } else ""
+            val prompt = "ការណែនាំអារម្មណ៍ (Acting): [$acting]$deliveryCue\nអត្ថបទខ្មែរត្រូវបញ្ចូលសំឡេង៖\n$text"
             val speechCfg = JSONObject().put("voiceConfig", JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voiceName)))
             val genCfg = JSONObject().put("responseModalities", JSONArray().put("AUDIO")).put("speechConfig", speechCfg)
             val payload = JSONObject()
@@ -559,7 +628,7 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
         val (_, dur) = parseTimeRangeSec(seg.time)
 
         // Primary: Gemini Native Audio expressive TTS tuned to active voice preset
-        val pcm = fetchGeminiTtsPcm(seg.kh, seg.character, seg.acting, dur, profile)
+        val pcm = fetchGeminiTtsPcm(seg.kh, seg.character, seg.acting, seg.vocalDelivery, dur, profile)
         if (pcm.isNotEmpty()) {
             val wav = addWavHeader(pcm, 24000)
             val f = File(cacheDir, "seg_${seg.index}_v${slot}.wav")
