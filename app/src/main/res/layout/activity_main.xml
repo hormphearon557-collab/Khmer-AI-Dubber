@@ -35,6 +35,18 @@
             android:textColor="#FFFFFF"
             android:layout_marginEnd="4dp"/>
         <Button
+            android:id="@+id/btnVoiceSettings"
+            android:layout_width="wrap_content"
+            android:layout_height="36dp"
+            android:minWidth="0dp"
+            android:paddingLeft="8dp"
+            android:paddingRight="8dp"
+            android:text="⚙️ API / Voice"
+            android:textSize="11sp"
+            android:backgroundTint="#1E293B"
+            android:textColor="#FFFFFF"
+            android:layout_marginEnd="4dp"/>
+        <Button
             android:id="@+id/btnPickVideo"
             android:layout_width="wrap_content"
             android:layout_height="36dp"

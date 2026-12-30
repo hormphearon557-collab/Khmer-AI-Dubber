@@ -17,15 +17,27 @@ import android.view.LayoutInflater
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import okhttp3.Response
+import okhttp3.WebSocket
+import okhttp3.WebSocketListener
+import okio.ByteString
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.*
 import java.net.HttpURLConnection
 import java.net.URL
-import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.security.MessageDigest
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
+import java.util.UUID
+import java.util.concurrent.CountDownLatch
+import java.util.concurrent.TimeUnit
 import kotlin.math.PI
 import kotlin.math.cos
 import kotlin.math.min
@@ -68,6 +80,7 @@ class MainActivity : AppCompatActivity() {
     private var isPreviewMode = false
     private val segments = mutableListOf<DubSegment>()
     private var mediaPlayer: MediaPlayer? = null
+    private var videoMediaPlayer: MediaPlayer? = null
     private val previewHandler = Handler(Looper.getMainLooper())
     private var previewTicker: Runnable? = null
     private var lastTriggeredSegmentIdx = -1
@@ -76,24 +89,31 @@ class MainActivity : AppCompatActivity() {
     private var activeVoiceSlot = 1
     private var voiceSpeed = 1.0f
     private val prefs by lazy { getSharedPreferences("khmer_dub_prefs", MODE_PRIVATE) }
+    private val httpClient by lazy {
+        OkHttpClient.Builder()
+            .connectTimeout(15, TimeUnit.SECONDS)
+            .readTimeout(30, TimeUnit.SECONDS)
+            .writeTimeout(15, TimeUnit.SECONDS)
+            .build()
+    }
 
-    // Tuned from the two attached reference videos
+    // Microsoft Edge Neural Khmer voices
     private val voiceProfiles = mapOf(
         1 to VoiceProfile(
             slot = 1,
             label = "🤖 សំឡេង AI",
-            prebuiltVoice = "Fenrir",
-            pitchFactor = 0.98f,
-            speedFactor = 1.05f,
-            toneStyle = "សំឡេងស្រទន់ ស្វាហាប់ និងលេងសើចបន្តិច បែបបុរសវ័យក្មេង"
+            prebuiltVoice = "km-KH-PisethNeural",
+            pitchFactor = 1.00f,
+            speedFactor = 1.02f,
+            toneStyle = "សំឡេងបុរសខ្មែរធម្មជាតិ ស្វាហាប់ ច្បាស់ និងត្រាប់តាមអារម្មណ៍ដើម"
         ),
         2 to VoiceProfile(
             slot = 2,
             label = "🎙️ សំឡេងមនុស្សពិត",
-            prebuiltVoice = "Kore",
-            pitchFactor = 1.05f,
+            prebuiltVoice = "km-KH-SreymomNeural",
+            pitchFactor = 1.00f,
             speedFactor = 1.00f,
-            toneStyle = "សំឡេងស្ត្រីវ័យក្មេង ស្រទន់ រួសរាយរាក់ទាក់ និងមានភាពរហ័សរហួន"
+            toneStyle = "សំឡេងស្ត្រីខ្មែរធម្មជាតិ ស្រទន់ រួសរាយរាក់ទាក់ និងដូចមនុស្សពិត"
         )
     )
 
@@ -142,9 +162,10 @@ class MainActivity : AppCompatActivity() {
         })
 
         videoView.setOnPreparedListener { mp ->
+            videoMediaPlayer = mp
             try {
                 if (isPreviewMode && previewVideoFile == null) {
-                    mp.setVolume(0f, 0f)
+                    mp.setVolume(0.85f, 0.85f)
                 } else {
                     mp.setVolume(1f, 1f)
                 }
@@ -160,6 +181,10 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.btnUpdate).setOnClickListener {
             checkForUpdates(manual = true)
+        }
+
+        findViewById<Button>(R.id.btnVoiceSettings).setOnClickListener {
+            showVoiceSettingsDialog()
         }
 
         findViewById<Button>(R.id.btnPickVideo).setOnClickListener {
@@ -408,33 +433,59 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
             }
         }.start()
     }
-    private fun tuneCharacterPcm(pcm: ByteArray, character: String, targetDurationSec: Float, voiceProfile: VoiceProfile? = null): ByteArray {
-        val basePitch = voiceProfile?.pitchFactor ?: when (character.uppercase()) {
-            "CHILD" -> 1.22f
-            "ELDER_MALE" -> 0.84f
-            "ELDER_FEMALE" -> 0.90f
-            else -> 1.0f
+    private fun showVoiceSettingsDialog() {
+        val layout = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(48, 32, 48, 16)
         }
-        val origSamples = pcm.size / 2
-        if (origSamples <= 0) return pcm
+        val tvHint = TextView(this).apply {
+            text = "ទុកទទេដើម្បីប្រើសំឡេង Microsoft Edge Neural (ឥតគិតថ្លៃ) ឬបញ្ចូល ElevenLabs API Key + Voice ID ខាងក្រោម៖"
+            textSize = 13f
+            setPadding(0, 0, 0, 20)
+        }
+        val etApiKey = EditText(this).apply {
+            hint = "ElevenLabs API Key (xi-api-key)"
+            setText(prefs.getString("elevenlabs_api_key", "") ?: "")
+            setSingleLine()
+        }
+        val etVoiceId = EditText(this).apply {
+            hint = "ElevenLabs Voice ID"
+            setText(prefs.getString("elevenlabs_voice_id", "") ?: "")
+            setSingleLine()
+        }
+        layout.addView(tvHint)
+        layout.addView(etApiKey)
+        layout.addView(etVoiceId)
 
-        var tuned = pcm
-        if (basePitch !in 0.99f..1.01f) {
-            val newSamples = (origSamples / basePitch).toInt().coerceAtLeast(1)
-            val out = ByteArray(newSamples * 2)
-            for (i in 0 until newSamples) {
-                val srcIdx = (i * basePitch).toInt().coerceIn(0, origSamples - 1) * 2
-                out[i * 2] = pcm[srcIdx]
-                out[i * 2 + 1] = pcm[srcIdx + 1]
+        AlertDialog.Builder(this)
+            .setTitle("⚙️ API / Voice Settings")
+            .setView(layout)
+            .setPositiveButton("រក្សាទុក") { _, _ ->
+                val key = etApiKey.text.toString().trim()
+                val vid = etVoiceId.text.toString().trim()
+                prefs.edit()
+                    .putString("elevenlabs_api_key", key)
+                    .putString("elevenlabs_voice_id", vid)
+                    .apply()
+                invalidateSegmentAudioCache()
+                previewVideoFile = null
+                tvStatus.text = if (key.isNotEmpty() && vid.isNotEmpty()) {
+                    "✅ បានរក្សាទុក ElevenLabs Voice (រួចរាល់)"
+                } else {
+                    "✅ កំពុងប្រើ Microsoft Edge Khmer Neural TTS"
+                }
             }
-            tuned = out
-        }
-
-        val presetSpeed = voiceProfile?.speedFactor ?: 1.0f
-        if (presetSpeed !in 0.98f..1.02f) {
-            tuned = timeStretchPcmNoPitch(tuned, 24000, presetSpeed)
-        }
-        return tuned
+            .setNeutralButton("សម្អាត (Use Edge TTS)") { _, _ ->
+                prefs.edit()
+                    .remove("elevenlabs_api_key")
+                    .remove("elevenlabs_voice_id")
+                    .apply()
+                invalidateSegmentAudioCache()
+                previewVideoFile = null
+                tvStatus.text = "✅ បានប្តូរមកប្រើ Microsoft Edge Khmer Neural TTS"
+            }
+            .setNegativeButton("បោះបង់", null)
+            .show()
     }
 
     private fun parseTimeRangeSec(timeStr: String): Pair<Float, Float> {
@@ -462,161 +513,160 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
         }
     }
 
-    private fun fetchGeminiTtsPcm(
+    private fun generateSecMsGec(): String {
+        val winEpochOffset = 11644473600L
+        var ticks = (System.currentTimeMillis() / 1000L) + winEpochOffset
+        ticks -= (ticks % 300L)
+        ticks *= 10_000_000L
+        val strToHash = "${ticks}6A5AA1D4EAFF4E9FB37E23D68491D6F4"
+        val digest = MessageDigest.getInstance("SHA-256").digest(strToHash.toByteArray(Charsets.US_ASCII))
+        return digest.joinToString("") { "%02X".format(it) }
+    }
+
+    private fun buildEdgeProsody(acting: String, vocalDelivery: String): Pair<String, String> {
+        val cue = "$acting $vocalDelivery".lowercase(Locale.ROOT)
+        return when {
+            cue.contains("ខឹង") || cue.contains("angry") || cue.contains("sharp") -> "+6%" to "-3%"
+            cue.contains("រំភើប") || cue.contains("សប្បាយ") || cue.contains("excited") || cue.contains("happy") -> "+6%" to "+4%"
+            cue.contains("យំ") || cue.contains("សោកសៅ") || cue.contains("sad") || cue.contains("cry") -> "-8%" to "-4%"
+            cue.contains("ខ្សឹប") || cue.contains("whisper") || cue.contains("gentle") || cue.contains("ស្រទន់") -> "-6%" to "-2%"
+            else -> "+0%" to "+0%"
+        }
+    }
+
+    private fun escapeXml(s: String): String = s
+        .replace("&", "&amp;")
+        .replace("<", "&lt;")
+        .replace(">", "&gt;")
+        .replace("\"", "&quot;")
+        .replace("'", "&apos;")
+
+    private fun fetchEdgeNeuralTtsMp3(
         text: String,
-        character: String = "FEMALE",
-        acting: String = "និយាយធម្មជាតិ",
-        vocalDelivery: String = "",
-        targetDurationSec: Float = 0f,
-        voiceProfile: VoiceProfile? = null
+        voiceName: String,
+        acting: String = "",
+        vocalDelivery: String = ""
     ): ByteArray {
-        if (text.isBlank()) return ByteArray(0)
+        val cleanText = text.replace(Regex("\\s+"), " ").trim()
+        if (cleanText.isEmpty()) return ByteArray(0)
         return try {
-            val voiceName = voiceProfile?.prebuiltVoice ?: when (character.uppercase()) {
-                "MALE" -> "Fenrir"
-                "FEMALE" -> "Kore"
-                "CHILD" -> "Leda"
-                "ELDER_MALE" -> "Charon"
-                "ELDER_FEMALE" -> "Aoede"
-                else -> "Kore"
-            }
-            val styleDesc = voiceProfile?.toneStyle ?: "និយាយធម្មជាតិ ដូចមនុស្សពិត"
-            val isAiMimic = voiceProfile?.slot == 1
-            val sysText = if (isAiMimic) {
-                "អ្នកគឺជាតារាបញ្ចូលសំឡេងភាពយន្តខ្មែរអាជីព។ ទម្រង់សំឡេងគោល៖ [$styleDesc]។ " +
-                    "សូមត្រាប់តាមសំឡេងដើមក្នុងវីដេអូ (mimic the original actor's exact pitch contour, speaking speed, emotional intensity, pauses, and inflection) " +
-                    "ខណៈពេលនិយាយភាសាខ្មែរធម្មជាតិ មានការដកដង្ហើមធម្មជាតិ និងចូលតួបំផុត ហាមអានរឹងដូចម៉ាស៊ីន។"
-            } else {
-                "អ្នកគឺជាតារាបញ្ចូលសំឡេងភាពយន្តខ្មែរអាជីព។ ទម្រង់សំឡេងគោល៖ [$styleDesc]។ " +
-                    "សូមសម្ដែងឱ្យចូលតួ និងស៊ីអារម្មណ៍បំផុត (excited, angry, sad, casual) មានការដកដង្ហើមធម្មជាតិ និងការលើកដាក់ទឹកដមសំឡេងដូចមនុស្សពិត ហាមអានរឹងដូចម៉ាស៊ីន។"
-            }
-            val sysInst = JSONObject().put(
-                "parts",
-                JSONArray().put(JSONObject().put("text", sysText as Any))
-            )
-            val deliveryCue = if (isAiMimic && vocalDelivery.isNotBlank()) {
-                "\nOriginal Video Vocal Delivery to Mimic: [$vocalDelivery]"
-            } else ""
-            val prompt = "ការណែនាំអារម្មណ៍ (Acting): [$acting]$deliveryCue\nអត្ថបទខ្មែរត្រូវបញ្ចូលសំឡេង៖\n$text"
-            val speechCfg = JSONObject().put("voiceConfig", JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voiceName)))
-            val genCfg = JSONObject().put("responseModalities", JSONArray().put("AUDIO")).put("speechConfig", speechCfg)
-            val payload = JSONObject()
-                .put("systemInstruction", sysInst)
-                .put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt as Any)))))
-                .put("generationConfig", genCfg)
+            val connId = UUID.randomUUID().toString().replace("-", "")
+            val gec = generateSecMsGec()
+            val wsUrl = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1" +
+                "?TrustedClientToken=6A5AA1D4EAFF4E9FB37E23D68491D6F4" +
+                "&Sec-MS-GEC=$gec" +
+                "&Sec-MS-GEC-Version=1-130.0.2849.68" +
+                "&ConnectionId=$connId"
 
-            val conn = (URL("https://${apiHost()}/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                connectTimeout = 15000
-                readTimeout = 60000
-                doOutput = true
+            val sdf = SimpleDateFormat("EEE MMM dd yyyy HH:mm:ss 'GMT+0000 (Coordinated Universal Time)'", Locale.US).apply {
+                timeZone = TimeZone.getTimeZone("UTC")
             }
-            OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payload.toString()) }
-            val code = conn.responseCode
-            val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-            val resStr = stream?.let { BufferedReader(InputStreamReader(it, "UTF-8")).use { r -> r.readText() } } ?: ""
-            conn.disconnect()
-            if (code !in 200..299 || resStr.isBlank()) return ByteArray(0)
+            val timestamp = sdf.format(Date())
+            val (rateStr, pitchStr) = buildEdgeProsody(acting, vocalDelivery)
+            val ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='km-KH'>" +
+                "<voice name='$voiceName'><prosody rate='$rateStr' pitch='$pitchStr'>${escapeXml(cleanText)}</prosody></voice></speak>"
 
-            val root = JSONObject(resStr)
-            val candidate = root.optJSONArray("candidates")?.optJSONObject(0) ?: return ByteArray(0)
-            val contentObj = candidate.optJSONObject("content") ?: return ByteArray(0)
-            val parts = contentObj.optJSONArray("parts") ?: return ByteArray(0)
+            val audioOut = ByteArrayOutputStream()
+            val latch = CountDownLatch(1)
 
-            var b64 = ""
-            for (i in 0 until parts.length()) {
-                val part = parts.optJSONObject(i) ?: continue
-                val inlineData = part.optJSONObject("inlineData")
-                if (inlineData != null) {
-                    b64 = inlineData.optString("data", "")
-                    if (b64.isNotEmpty()) break
+            val request = Request.Builder()
+                .url(wsUrl)
+                .header("Pragma", "no-cache")
+                .header("Cache-Control", "no-cache")
+                .header("Origin", "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold")
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0")
+                .build()
+
+            val ws = httpClient.newWebSocket(request, object : WebSocketListener() {
+                override fun onOpen(webSocket: WebSocket, response: Response) {
+                    val cfgMsg = "X-Timestamp:$timestamp\r\n" +
+                        "Content-Type:application/json; charset=utf-8\r\n" +
+                        "Path:speech.config\r\n\r\n" +
+                        "{\"context\":{\"synthesis\":{\"audio\":{\"metadataoptions\":{\"sentenceBoundaryEnabled\":\"false\",\"wordBoundaryEnabled\":\"false\"},\"outputFormat\":\"audio-24khz-48kbitrate-mono-mp3\"}}}}"
+                    webSocket.send(cfgMsg)
+
+                    val reqId = UUID.randomUUID().toString().replace("-", "")
+                    val ssmlMsg = "X-RequestId:$reqId\r\n" +
+                        "Content-Type:application/ssml+xml\r\n" +
+                        "X-Timestamp:$timestamp\r\n" +
+                        "Path:ssml\r\n\r\n" +
+                        ssml
+                    webSocket.send(ssmlMsg)
                 }
-            }
-            if (b64.isEmpty()) return ByteArray(0)
-            val raw = Base64.decode(b64, Base64.DEFAULT)
-            if (raw.isEmpty()) return ByteArray(0)
-            val pcm = if (raw.size > 44 && raw[0] == 'R'.code.toByte()) raw.copyOfRange(44, raw.size) else raw
-            tuneCharacterPcm(pcm, character, targetDurationSec, voiceProfile)
+
+                override fun onMessage(webSocket: WebSocket, text: String) {
+                    if (text.contains("Path:turn.end")) {
+                        webSocket.close(1000, "done")
+                        latch.countDown()
+                    }
+                }
+
+                override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
+                    val raw = bytes.toByteArray()
+                    val marker = "Path:audio\r\n".toByteArray(Charsets.US_ASCII)
+                    val idx = indexOfBytes(raw, marker)
+                    if (idx >= 0) {
+                        val audioStart = idx + marker.size
+                        if (audioStart < raw.size) {
+                            synchronized(audioOut) {
+                                audioOut.write(raw, audioStart, raw.size - audioStart)
+                            }
+                        }
+                    }
+                }
+
+                override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    latch.countDown()
+                }
+
+                override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    latch.countDown()
+                }
+            })
+
+            latch.await(25, TimeUnit.SECONDS)
+            try { ws.cancel() } catch (_: Exception) {}
+            audioOut.toByteArray()
         } catch (_: Exception) {
             ByteArray(0)
         }
     }
 
-    private fun splitTextForTts(text: String, maxLen: Int = 180): List<String> {
-        val clean = text.replace(Regex("\\s+"), " ").trim()
-        if (clean.isEmpty()) return emptyList()
-        if (clean.length <= maxLen) return listOf(clean)
-
-        val chunks = mutableListOf<String>()
-        var idx = 0
-        val breakChars = setOf('។', '!', '?', ',', ';', ' ', '\u200B')
-        while (idx < clean.length) {
-            val end = minOf(idx + maxLen, clean.length)
-            if (end == clean.length) {
-                chunks.add(clean.substring(idx).trim())
-                break
+    private fun indexOfBytes(haystack: ByteArray, needle: ByteArray): Int {
+        outer@ for (i in 0..(haystack.size - needle.size)) {
+            for (j in needle.indices) {
+                if (haystack[i + j] != needle[j]) continue@outer
             }
-            var splitAt = -1
-            for (i in end downTo idx + (maxLen / 3)) {
-                if (clean[i - 1] in breakChars) {
-                    splitAt = i
-                    break
-                }
-            }
-            if (splitAt <= idx) splitAt = end
-            val part = clean.substring(idx, splitAt).trim()
-            if (part.isNotEmpty()) chunks.add(part)
-            idx = splitAt
+            return i
         }
-        return chunks
+        return -1
     }
 
-    private fun fetchGoogleKhmerTtsMp3(text: String): ByteArray {
-        val chunks = splitTextForTts(text, 180)
-        if (chunks.isEmpty()) return ByteArray(0)
-        val out = ByteArrayOutputStream()
-        val clients = listOf("tw-ob", "gtx")
-
-        for (chunk in chunks) {
-            var chunkBytes: ByteArray? = null
-            val encoded = URLEncoder.encode(chunk, "UTF-8")
-            outer@ for (client in clients) {
-                for (attempt in 0 until 2) {
-                    var conn: HttpURLConnection? = null
-                    try {
-                        val url = URL("https://translate.google.com/translate_tts?ie=UTF-8&client=$client&tl=km&q=$encoded")
-                        conn = (url.openConnection() as HttpURLConnection).apply {
-                            requestMethod = "GET"
-                            setRequestProperty(
-                                "User-Agent",
-                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
-                            )
-                            setRequestProperty("Referer", "https://translate.google.com/")
-                            setRequestProperty("Accept", "audio/mpeg, audio/*;q=0.9, */*;q=0.8")
-                            connectTimeout = 15000
-                            readTimeout = 30000
-                        }
-                        if (conn.responseCode in 200..299) {
-                            val bytes = conn.inputStream.use { it.readBytes() }
-                            val isHtml = bytes.size >= 5 && bytes.copyOfRange(0, minOf(15, bytes.size))
-                                .toString(Charsets.UTF_8).trimStart().startsWith("<")
-                            if (bytes.size > 128 && !isHtml) {
-                                chunkBytes = bytes
-                                break@outer
-                            }
-                        }
-                    } catch (_: Exception) {
-                    } finally {
-                        try { conn?.disconnect() } catch (_: Exception) {}
-                    }
-                    try { Thread.sleep(200) } catch (_: Exception) {}
-                }
+    private fun fetchElevenLabsMp3(text: String, apiKey: String, voiceId: String): ByteArray {
+        val cleanText = text.replace(Regex("\\s+"), " ").trim()
+        if (cleanText.isEmpty() || apiKey.isBlank() || voiceId.isBlank()) return ByteArray(0)
+        return try {
+            val conn = (URL("https://api.elevenlabs.io/v1/text-to-speech/$voiceId").openConnection() as HttpURLConnection).apply {
+                requestMethod = "POST"
+                setRequestProperty("xi-api-key", apiKey)
+                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                setRequestProperty("Accept", "audio/mpeg")
+                connectTimeout = 15000
+                readTimeout = 30000
+                doOutput = true
             }
-            if (chunkBytes == null) return ByteArray(0)
-            out.write(chunkBytes)
+            val payload = JSONObject()
+                .put("text", cleanText)
+                .put("model_id", "eleven_multilingual_v2")
+                .put("voice_settings", JSONObject().put("stability", 0.5).put("similarity_boost", 0.75))
+            OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payload.toString()) }
+            val code = conn.responseCode
+            val bytes = if (code in 200..299) conn.inputStream.use { it.readBytes() } else ByteArray(0)
+            conn.disconnect()
+            if (bytes.size > 128) bytes else ByteArray(0)
+        } catch (_: Exception) {
+            ByteArray(0)
         }
-        return out.toByteArray()
     }
 
     private fun ensureSegmentAudio(seg: DubSegment): File? {
@@ -625,70 +675,38 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
 
         val slot = activeVoiceSlot
         val profile = voiceProfiles[slot]
-        val (_, dur) = parseTimeRangeSec(seg.time)
+        val voiceName = profile?.prebuiltVoice ?: "km-KH-PisethNeural"
 
-        // Primary: Gemini Native Audio expressive TTS tuned to active voice preset
-        val pcm = fetchGeminiTtsPcm(seg.kh, seg.character, seg.acting, seg.vocalDelivery, dur, profile)
-        if (pcm.isNotEmpty()) {
-            val wav = addWavHeader(pcm, 24000)
-            val f = File(cacheDir, "seg_${seg.index}_v${slot}.wav")
-            FileOutputStream(f).use { it.write(wav) }
+        // Optional ElevenLabs override if user configured API Key + Voice ID
+        val elKey = prefs.getString("elevenlabs_api_key", "")?.trim() ?: ""
+        val elVoice = prefs.getString("elevenlabs_voice_id", "")?.trim() ?: ""
+        if (elKey.isNotEmpty() && elVoice.isNotEmpty()) {
+            val elMp3 = fetchElevenLabsMp3(seg.kh, elKey, elVoice)
+            if (elMp3.isNotEmpty()) {
+                val f = File(cacheDir, "seg_${seg.index}_v${slot}_el.mp3")
+                FileOutputStream(f).use { it.write(elMp3) }
+                seg.audioFile = f
+                return f
+            }
+        }
+
+        // Primary: Microsoft Edge Neural Khmer TTS (km-KH-PisethNeural / km-KH-SreymomNeural)
+        val mp3Bytes = fetchEdgeNeuralTtsMp3(seg.kh, voiceName, seg.acting, seg.vocalDelivery)
+        if (mp3Bytes.isNotEmpty()) {
+            val f = File(cacheDir, "seg_${seg.index}_v${slot}.mp3")
+            FileOutputStream(f).use { it.write(mp3Bytes) }
             seg.audioFile = f
             return f
         }
-
-        // Safe fallback: Google Translate Khmer TTS with emotional pitch/rate variation
-        val mp3Bytes = fetchGoogleKhmerTtsMp3(seg.kh)
-        if (mp3Bytes.isNotEmpty()) {
-            val tmpMp3 = File(cacheDir, "seg_${seg.index}_v${slot}_raw.mp3")
-            FileOutputStream(tmpMp3).use { it.write(mp3Bytes) }
-            val tunedFile = try {
-                val rawPcm = decodeAudioToMonoPcm(tmpMp3, 24000)
-                if (rawPcm.isNotEmpty()) {
-                    val emotionalPcm = applyEmotionalFallbackPcm(rawPcm, seg.character, seg.acting, dur, profile)
-                    val wavFile = File(cacheDir, "seg_${seg.index}_v${slot}.wav")
-                    FileOutputStream(wavFile).use { it.write(addWavHeader(emotionalPcm, 24000)) }
-                    tmpMp3.delete()
-                    wavFile
-                } else {
-                    tmpMp3
-                }
-            } catch (_: Exception) {
-                tmpMp3
-            }
-            seg.audioFile = tunedFile
-            return tunedFile
-        }
         return null
-    }
-
-    private fun applyEmotionalFallbackPcm(
-        pcm: ByteArray,
-        character: String,
-        acting: String,
-        targetDurationSec: Float,
-        voiceProfile: VoiceProfile?
-    ): ByteArray {
-        val act = acting.lowercase(Locale.ROOT)
-        val (emoPitch, emoSpeed) = when {
-            act.contains("ខឹង") || act.contains("angry") || act.contains("ស្រែក") -> 0.97f to 1.07f
-            act.contains("រំភើប") || act.contains("សប្បាយ") || act.contains("excited") || act.contains("happy") -> 1.05f to 1.06f
-            act.contains("យំ") || act.contains("សោកសៅ") || act.contains("sad") || act.contains("អួល") -> 0.95f to 0.91f
-            act.contains("ខ្សឹប") || act.contains("whisper") || act.contains("ស្រទន់") -> 0.98f to 0.93f
-            else -> 1.0f to 1.0f
-        }
-        val baseProfile = voiceProfile?.let {
-            it.copy(
-                pitchFactor = (it.pitchFactor * emoPitch).coerceIn(0.82f, 1.25f),
-                speedFactor = (it.speedFactor * emoSpeed).coerceIn(0.85f, 1.20f)
-            )
-        }
-        return tuneCharacterPcm(pcm, character, targetDurationSec, baseProfile)
     }
 
     private fun playAudioFile(file: File, statusOnStart: String, onDone: (() -> Unit)? = null) {
         try {
             mediaPlayer?.release()
+            if (isPreviewMode && previewVideoFile == null) {
+                try { videoMediaPlayer?.setVolume(0.20f, 0.20f) } catch (_: Exception) {}
+            }
             mediaPlayer = MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
@@ -698,8 +716,16 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                 )
                 setDataSource(file.absolutePath)
                 setVolume(1.0f, 1.0f)
-                setOnCompletionListener { onDone?.invoke() }
+                setOnCompletionListener {
+                    if (isPreviewMode && previewVideoFile == null) {
+                        try { videoMediaPlayer?.setVolume(0.85f, 0.85f) } catch (_: Exception) {}
+                    }
+                    onDone?.invoke()
+                }
                 setOnErrorListener { _, what, extra ->
+                    if (isPreviewMode && previewVideoFile == null) {
+                        try { videoMediaPlayer?.setVolume(0.85f, 0.85f) } catch (_: Exception) {}
+                    }
                     tvStatus.text = "⚠️ Error ចាក់សំឡេង ($what/$extra)"
                     true
                 }
@@ -726,6 +752,10 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
             mediaPlayer?.release()
         } catch (_: Exception) {}
         mediaPlayer = null
+        try {
+            val vol = if (isPreviewMode && previewVideoFile == null) 0.85f else 1.0f
+            videoMediaPlayer?.setVolume(vol, vol)
+        } catch (_: Exception) {}
     }
 
     private fun playSingleSegment(seg: DubSegment) {
@@ -914,17 +944,50 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
         return out
     }
 
+    private fun applyAutoDuckingPcm(
+        bgmPcm: ByteArray,
+        sampleRate: Int,
+        speechIntervals: List<Pair<Int, Int>>,
+        duckGain: Float = 0.20f,
+        idleGain: Float = 0.85f
+    ): ByteArray {
+        val totalSamples = bgmPcm.size / 2
+        if (totalSamples == 0) return bgmPcm
+        val isSpeech = BooleanArray(totalSamples)
+        for ((s, e) in speechIntervals) {
+            val start = s.coerceIn(0, totalSamples - 1)
+            val end = e.coerceIn(start, totalSamples)
+            for (i in start until end) isSpeech[i] = true
+        }
+        val out = ByteArray(bgmPcm.size)
+        val inBuf = ByteBuffer.wrap(bgmPcm).order(ByteOrder.LITTLE_ENDIAN)
+        val outBuf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        val rampStep = 1.0f / (sampleRate * 0.15f).coerceAtLeast(1f)
+        var currentGain = idleGain
+        for (i in 0 until totalSamples) {
+            val targetGain = if (isSpeech[i]) duckGain else idleGain
+            if (currentGain < targetGain) {
+                currentGain = minOf(targetGain, currentGain + rampStep)
+            } else if (currentGain > targetGain) {
+                currentGain = maxOf(targetGain, currentGain - rampStep)
+            }
+            val s = (inBuf.getShort(i * 2) * currentGain).toInt().coerceIn(-32768, 32767).toShort()
+            outBuf.putShort(i * 2, s)
+        }
+        return out
+    }
+
     private fun exportFullVideo(videoUri: Uri) {
         Thread {
             try {
                 val rawBgm = try { decodeAudioToMonoPcm(videoUri, 24000) } catch (_: Exception) { ByteArray(0) }
-                val bgmPcm = scalePcmVolume(rawBgm, 0.18f)
                 val maxEndSec = segments.maxOfOrNull {
                     val (s, d) = parseTimeRangeSec(it.time)
                     s + d
                 } ?: 5f
-                val voiceBufferSize = maxOf(bgmPcm.size, ((maxEndSec + 2f) * 24000f).toInt() * 2)
+                val voiceBufferSize = maxOf(rawBgm.size, ((maxEndSec + 2f) * 24000f).toInt() * 2)
                 val fullVoicePcm = ByteArray(voiceBufferSize)
+                val speechIntervals = mutableListOf<Pair<Int, Int>>()
                 var generatedCount = 0
 
                 for (seg in segments) {
@@ -940,9 +1003,13 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                     val segPcm = fitDurationPcm(speedPcm, 24000, durSec)
                     if (segPcm.isNotEmpty()) {
                         generatedCount++
-                        val startByte = ((startSec * 24000).toInt() * 2).coerceIn(0, fullVoicePcm.size)
+                        val startSample = (startSec * 24000f).toInt().coerceAtLeast(0)
+                        val startByte = (startSample * 2).coerceIn(0, fullVoicePcm.size)
                         val copyLen = minOf(segPcm.size, fullVoicePcm.size - startByte)
-                        if (copyLen > 0) System.arraycopy(segPcm, 0, fullVoicePcm, startByte, copyLen)
+                        if (copyLen > 0) {
+                            System.arraycopy(segPcm, 0, fullVoicePcm, startByte, copyLen)
+                            speechIntervals.add(startSample to (startSample + copyLen / 2))
+                        }
                     }
                 }
 
@@ -951,8 +1018,9 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                     return@Thread
                 }
 
-                safeStatus("⏳ កំពុងផ្គុំសំឡេង & រូបភាពជា MP4...")
-                val mixedPcm = mixPcmAudio(bgmPcm, fullVoicePcm)
+                safeStatus("⏳ កំពុងផ្គុំសំឡេងខ្មែរ + ភ្លេងដើម (Auto-Ducking) ជា MP4...")
+                val duckedBgm = applyAutoDuckingPcm(rawBgm, 24000, speechIntervals, duckGain = 0.20f, idleGain = 0.85f)
+                val mixedPcm = mixPcmAudio(duckedBgm, fullVoicePcm)
                 val tempAac = File(cacheDir, "full_dub.m4a")
                 encodePcmToAac(mixedPcm, 24000, tempAac)
 
