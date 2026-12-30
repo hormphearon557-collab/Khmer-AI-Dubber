@@ -1,8 +1,10 @@
 plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
+def vCode = project.hasProperty('versionCode') ? project.property('versionCode').toInteger() : 1
+def vName = project.hasProperty('versionName') ? project.property('versionName').toString() : "1.0.0"
 android {
     namespace 'com.khmer.dub'
     compileSdk 34
-    defaultConfig { applicationId "com.khmer.dub"; minSdk 24; targetSdk 34; versionCode 1; versionName "1.0" }
+    defaultConfig { applicationId "com.khmer.dub"; minSdk 24; targetSdk 34; versionCode vCode; versionName vName }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = '17' }
 }

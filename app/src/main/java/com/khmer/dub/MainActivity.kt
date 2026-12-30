@@ -6,12 +6,15 @@ import android.content.Intent
 import android.graphics.Color
 import android.media.*
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.provider.Settings
 import android.util.Base64
 import android.view.LayoutInflater
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
+import androidx.core.content.FileProvider
 import org.json.JSONArray
 import org.json.JSONObject
 import java.io.*
@@ -81,6 +84,8 @@ class MainActivity : AppCompatActivity() {
             btnTabOriginal.setBackgroundColor(Color.parseColor("#161326"))
             videoView.setVideoPath(f.absolutePath); videoView.start()
         }
+
+        checkForUpdates()
     }
 
     @Deprecated("Deprecated in Java")
@@ -146,7 +151,7 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                 val p2 = JSONObject(); p2.put("text", prompt as Any)
                 val parts = JSONArray(); parts.put(p1); parts.put(p2)
                 val payload = JSONObject(); payload.put("contents", JSONArray().put(JSONObject().put("parts", parts as Any)))
-                val conn = (URL("https://${apiHost()}/v1beta/models/gemini-2.5-flash:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
+                val conn = (URL("https://${apiHost()}/v1beta/models/gemini-3.5-flash-lite:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"; setRequestProperty("Content-Type", "application/json; charset=UTF-8"); doOutput = true
                 }
                 OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payload.toString()) }
@@ -344,6 +349,151 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
         if (vTrack >= 0) while (true) { val s = vExt.readSampleData(buf, 0); if (s < 0) break; info.set(0, s, vExt.sampleTime, vExt.sampleFlags); muxer.writeSampleData(vMux, buf, info); vExt.advance() }
         if (aTrack >= 0) while (true) { val s = aExt.readSampleData(buf, 0); if (s < 0) break; info.set(0, s, aExt.sampleTime, aExt.sampleFlags); muxer.writeSampleData(aMux, buf, info); aExt.advance() }
         muxer.stop(); muxer.release(); vExt.release(); aExt.release()
+    }
+
+    private fun isNewerVersion(remote: String, current: String): Boolean {
+        val rParts = remote.trim().removePrefix("v").removePrefix("V").split(".").map { it.toIntOrNull() ?: 0 }
+        val cParts = current.trim().removePrefix("v").removePrefix("V").split(".").map { it.toIntOrNull() ?: 0 }
+        val maxLen = maxOf(rParts.size, cParts.size)
+        for (i in 0 until maxLen) {
+            val r = rParts.getOrElse(i) { 0 }
+            val c = cParts.getOrElse(i) { 0 }
+            if (r != c) return r > c
+        }
+        return false
+    }
+
+    private fun checkForUpdates() {
+        Thread {
+            try {
+                val url = URL("https://api.github.com/repos/hormphearon557-collab/Khmer-AI-Dubber/releases/latest")
+                val conn = (url.openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    setRequestProperty("Accept", "application/vnd.github+json")
+                    setRequestProperty("User-Agent", "Khmer-AI-Dubber")
+                    connectTimeout = 8000
+                    readTimeout = 8000
+                }
+                if (conn.responseCode !in 200..299) return@Thread
+                val body = BufferedReader(InputStreamReader(conn.inputStream, "UTF-8")).use { it.readText() }
+                val json = JSONObject(body)
+                val latestTag = json.optString("tag_name", "").trim()
+                if (latestTag.isEmpty()) return@Thread
+
+                val pInfo = packageManager.getPackageInfo(packageName, 0)
+                val currentVersion = pInfo.versionName ?: "1.0.0"
+                if (!isNewerVersion(latestTag, currentVersion)) return@Thread
+
+                val assets = json.optJSONArray("assets") ?: return@Thread
+                var apkUrl: String? = null
+                for (i in 0 until assets.length()) {
+                    val asset = assets.getJSONObject(i)
+                    if (asset.optString("name", "").endsWith(".apk", ignoreCase = true)) {
+                        apkUrl = asset.optString("browser_download_url", "")
+                        if (apkUrl.isNotEmpty()) break
+                    }
+                }
+                if (apkUrl.isNullOrEmpty()) return@Thread
+
+                val notes = json.optString("body", "").trim()
+                val downloadUrl = apkUrl
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    val msg = buildString {
+                        append("Current version: v${currentVersion.removePrefix("v")}\n")
+                        append("New version: $latestTag")
+                        if (notes.isNotEmpty()) append("\n\n$notes")
+                    }
+                    AlertDialog.Builder(this)
+                        .setTitle("មានកំណែថ្មី (Update Available)")
+                        .setMessage(msg)
+                        .setPositiveButton("Update Now") { _, _ ->
+                            downloadAndInstallApk(downloadUrl)
+                        }
+                        .setNegativeButton("Later", null)
+                        .show()
+                }
+            } catch (_: Exception) {
+                // Ignore update check errors when offline or rate-limited
+            }
+        }.start()
+    }
+
+    private fun downloadAndInstallApk(initialUrl: String) {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O && !packageManager.canRequestPackageInstalls()) {
+            Toast.makeText(this, "Please allow installing unknown apps, then tap Update Now again.", Toast.LENGTH_LONG).show()
+            startActivity(Intent(Settings.ACTION_MANAGE_UNKNOWN_APP_SOURCES, Uri.parse("package:$packageName")))
+            return
+        }
+        tvStatus.text = "⏳ កំពុងទាញយកកំណែថ្មី..."
+        Thread {
+            try {
+                var currentUrl = initialUrl
+                var conn: HttpURLConnection
+                var redirects = 0
+                while (true) {
+                    conn = (URL(currentUrl).openConnection() as HttpURLConnection).apply {
+                        instanceFollowRedirects = true
+                        setRequestProperty("User-Agent", "Khmer-AI-Dubber")
+                        connectTimeout = 15000
+                        readTimeout = 60000
+                    }
+                    val code = conn.responseCode
+                    if (code in 300..399 && redirects < 5) {
+                        val loc = conn.getHeaderField("Location") ?: break
+                        conn.disconnect()
+                        currentUrl = loc
+                        redirects++
+                        continue
+                    }
+                    break
+                }
+                if (conn.responseCode !in 200..299) {
+                    val code = conn.responseCode
+                    conn.disconnect()
+                    runOnUiThread { tvStatus.text = "Update download failed (HTTP $code)" }
+                    return@Thread
+                }
+                val totalBytes = conn.contentLengthLong
+                val updatesDir = File(cacheDir, "updates").apply { mkdirs() }
+                val apkFile = File(updatesDir, "update.apk")
+                if (apkFile.exists()) apkFile.delete()
+
+                conn.inputStream.use { input ->
+                    FileOutputStream(apkFile).use { output ->
+                        val buffer = ByteArray(16 * 1024)
+                        var downloaded = 0L
+                        var lastPct = -1
+                        var read: Int
+                        while (input.read(buffer).also { read = it } != -1) {
+                            output.write(buffer, 0, read)
+                            downloaded += read
+                            if (totalBytes > 0) {
+                                val pct = ((downloaded * 100) / totalBytes).toInt()
+                                if (pct != lastPct && pct % 5 == 0) {
+                                    lastPct = pct
+                                    runOnUiThread { tvStatus.text = "⏳ កំពុងទាញយកកំណែថ្មី... $pct%" }
+                                }
+                            }
+                        }
+                    }
+                }
+                conn.disconnect()
+
+                runOnUiThread {
+                    tvStatus.text = "✅ ទាញយករួចរាល់! កំពុងបើកការដំឡើង..."
+                    val apkUri = FileProvider.getUriForFile(this, "$packageName.fileprovider", apkFile)
+                    val installIntent = Intent(Intent.ACTION_VIEW).apply {
+                        setDataAndType(apkUri, "application/vnd.android.package-archive")
+                        addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION)
+                        addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+                    }
+                    startActivity(installIntent)
+                }
+            } catch (e: Exception) {
+                runOnUiThread { tvStatus.text = "Update Error: ${e.message}" }
+            }
+        }.start()
     }
 
     override fun onDestroy() { mediaPlayer?.release(); super.onDestroy() }
