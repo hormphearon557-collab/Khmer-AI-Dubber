@@ -9,6 +9,8 @@ import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.os.Environment
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.util.Base64
 import android.view.LayoutInflater
@@ -20,6 +22,7 @@ import org.json.JSONObject
 import java.io.*
 import java.net.HttpURLConnection
 import java.net.URL
+import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.min
@@ -40,6 +43,10 @@ class MainActivity : AppCompatActivity() {
     private var isPreviewMode = false
     private val segments = mutableListOf<DubSegment>()
     private var mediaPlayer: MediaPlayer? = null
+    private val previewHandler = Handler(Looper.getMainLooper())
+    private var previewTicker: Runnable? = null
+    private var lastTriggeredSegmentIdx = -1
+    private var lastVideoPosMs = -1
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -51,12 +58,25 @@ class MainActivity : AppCompatActivity() {
         btnTabOriginal = findViewById(R.id.btnTabOriginal)
         btnTabPreview = findViewById(R.id.btnTabPreview)
 
+        videoView.setOnPreparedListener { mp ->
+            try {
+                if (isPreviewMode && previewVideoFile == null) {
+                    mp.setVolume(0f, 0f)
+                } else {
+                    mp.setVolume(1f, 1f)
+                }
+            } catch (_: Exception) {}
+        }
         videoView.setOnErrorListener { _, _, _ ->
             safeStatus("⚠️ មិនអាចចាក់វីដេអូនេះបានទេ")
             true
         }
         videoView.setOnClickListener {
             try { if (videoView.isPlaying) videoView.pause() else videoView.start() } catch (_: Exception) {}
+        }
+
+        findViewById<Button>(R.id.btnUpdate).setOnClickListener {
+            checkForUpdates(manual = true)
         }
 
         findViewById<Button>(R.id.btnPickVideo).setOnClickListener {
@@ -76,6 +96,7 @@ class MainActivity : AppCompatActivity() {
         findViewById<Button>(R.id.btnExportVideo).setOnClickListener {
             val uri = originalVideoUri ?: return@setOnClickListener
             if (segments.isEmpty()) return@setOnClickListener Toast.makeText(this, "សូមចុចបកប្រែជាមុនសិន!", Toast.LENGTH_SHORT).show()
+            stopPreviewSync()
             tvStatus.text = "⏳ កំពុងផលិតសំឡេងខ្មែរមានទឹកដម & វីដេអូ MP4..."
             exportFullVideo(uri)
         }
@@ -83,6 +104,7 @@ class MainActivity : AppCompatActivity() {
         btnTabOriginal.setOnClickListener {
             try {
                 isPreviewMode = false
+                stopPreviewSync()
                 btnTabOriginal.setBackgroundColor(Color.parseColor("#6D28D9"))
                 btnTabPreview.setBackgroundColor(Color.parseColor("#161326"))
                 originalVideoUri?.let { videoView.setVideoURI(it); videoView.start() }
@@ -90,17 +112,10 @@ class MainActivity : AppCompatActivity() {
         }
 
         btnTabPreview.setOnClickListener {
-            try {
-                val f = previewVideoFile ?: return@setOnClickListener Toast.makeText(this, "សូមចុច '💾 MP4' ដើម្បីផលិតវីដេអូខ្មែរជាមុនសិន!", Toast.LENGTH_SHORT).show()
-                if (!f.exists()) return@setOnClickListener Toast.makeText(this, "រកមិនឃើញឯកសារ MP4 ទេ!", Toast.LENGTH_SHORT).show()
-                isPreviewMode = true
-                btnTabPreview.setBackgroundColor(Color.parseColor("#6D28D9"))
-                btnTabOriginal.setBackgroundColor(Color.parseColor("#161326"))
-                videoView.setVideoPath(f.absolutePath); videoView.start()
-            } catch (_: Exception) {}
+            startKhmerPreview()
         }
 
-        try { checkForUpdates() } catch (_: Exception) {}
+        try { checkForUpdates(manual = false) } catch (_: Exception) {}
     }
 
     @Deprecated("Deprecated in Java")
@@ -320,77 +335,323 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
         }
     }
 
+    private fun splitTextForTts(text: String, maxLen: Int = 180): List<String> {
+        val clean = text.replace(Regex("\\s+"), " ").trim()
+        if (clean.isEmpty()) return emptyList()
+        if (clean.length <= maxLen) return listOf(clean)
+
+        val chunks = mutableListOf<String>()
+        var idx = 0
+        val breakChars = setOf('។', '!', '?', ',', ';', ' ', '\u200B')
+        while (idx < clean.length) {
+            val end = minOf(idx + maxLen, clean.length)
+            if (end == clean.length) {
+                chunks.add(clean.substring(idx).trim())
+                break
+            }
+            var splitAt = -1
+            for (i in end downTo idx + (maxLen / 3)) {
+                if (clean[i - 1] in breakChars) {
+                    splitAt = i
+                    break
+                }
+            }
+            if (splitAt <= idx) splitAt = end
+            val part = clean.substring(idx, splitAt).trim()
+            if (part.isNotEmpty()) chunks.add(part)
+            idx = splitAt
+        }
+        return chunks
+    }
+
+    private fun fetchGoogleKhmerTtsMp3(text: String): ByteArray {
+        val chunks = splitTextForTts(text, 180)
+        if (chunks.isEmpty()) return ByteArray(0)
+        val out = ByteArrayOutputStream()
+        val clients = listOf("tw-ob", "gtx")
+
+        for (chunk in chunks) {
+            var chunkBytes: ByteArray? = null
+            val encoded = URLEncoder.encode(chunk, "UTF-8")
+            outer@ for (client in clients) {
+                for (attempt in 0 until 2) {
+                    var conn: HttpURLConnection? = null
+                    try {
+                        val url = URL("https://translate.google.com/translate_tts?ie=UTF-8&client=$client&tl=km&q=$encoded")
+                        conn = (url.openConnection() as HttpURLConnection).apply {
+                            requestMethod = "GET"
+                            setRequestProperty(
+                                "User-Agent",
+                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
+                            )
+                            setRequestProperty("Referer", "https://translate.google.com/")
+                            setRequestProperty("Accept", "audio/mpeg, audio/*;q=0.9, */*;q=0.8")
+                            connectTimeout = 15000
+                            readTimeout = 30000
+                        }
+                        if (conn.responseCode in 200..299) {
+                            val bytes = conn.inputStream.use { it.readBytes() }
+                            val isHtml = bytes.size >= 5 && bytes.copyOfRange(0, minOf(15, bytes.size))
+                                .toString(Charsets.UTF_8).trimStart().startsWith("<")
+                            if (bytes.size > 128 && !isHtml) {
+                                chunkBytes = bytes
+                                break@outer
+                            }
+                        }
+                    } catch (_: Exception) {
+                    } finally {
+                        try { conn?.disconnect() } catch (_: Exception) {}
+                    }
+                    try { Thread.sleep(200) } catch (_: Exception) {}
+                }
+            }
+            if (chunkBytes == null) return ByteArray(0)
+            out.write(chunkBytes)
+        }
+        return out.toByteArray()
+    }
+
+    private fun ensureSegmentAudio(seg: DubSegment): File? {
+        val existing = seg.audioFile
+        if (existing != null && existing.exists() && existing.length() > 128) return existing
+
+        val mp3Bytes = fetchGoogleKhmerTtsMp3(seg.kh)
+        if (mp3Bytes.isNotEmpty()) {
+            val f = File(cacheDir, "seg_${seg.index}.mp3")
+            FileOutputStream(f).use { it.write(mp3Bytes) }
+            seg.audioFile = f
+            return f
+        }
+
+        // Secondary fallback: Gemini TTS if Google Translate TTS is unreachable
+        val (_, dur) = parseTimeRangeSec(seg.time)
+        val pcm = fetchGeminiTtsPcm(seg.kh, seg.character, seg.acting, dur)
+        if (pcm.isNotEmpty()) {
+            val wav = addWavHeader(pcm, 24000)
+            val f = File(cacheDir, "seg_${seg.index}.wav")
+            FileOutputStream(f).use { it.write(wav) }
+            seg.audioFile = f
+            return f
+        }
+        return null
+    }
+
+    private fun playAudioFile(file: File, statusOnStart: String, onDone: (() -> Unit)? = null) {
+        try {
+            mediaPlayer?.release()
+            mediaPlayer = MediaPlayer().apply {
+                setAudioAttributes(
+                    AudioAttributes.Builder()
+                        .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH)
+                        .setUsage(AudioAttributes.USAGE_MEDIA)
+                        .build()
+                )
+                setDataSource(file.absolutePath)
+                setVolume(1.0f, 1.0f)
+                setOnCompletionListener { onDone?.invoke() }
+                setOnErrorListener { _, what, extra ->
+                    tvStatus.text = "⚠️ Error ចាក់សំឡេង ($what/$extra)"
+                    true
+                }
+                prepare()
+                start()
+            }
+            tvStatus.text = statusOnStart
+        } catch (e: Exception) {
+            tvStatus.text = "Error ចាក់សំឡេង: ${e.message}"
+        }
+    }
+
+    private fun stopPreviewSync() {
+        previewTicker?.let { previewHandler.removeCallbacks(it) }
+        previewTicker = null
+        lastTriggeredSegmentIdx = -1
+        lastVideoPosMs = -1
+        try {
+            mediaPlayer?.release()
+        } catch (_: Exception) {}
+        mediaPlayer = null
+    }
+
     private fun playSingleSegment(seg: DubSegment) {
-        tvStatus.text = "⏳ កំពុងបង្កើតសំឡេងឃ្លាទី ${seg.index} (${seg.character})..."
+        stopPreviewSync()
+        try { if (videoView.isPlaying) videoView.pause() } catch (_: Exception) {}
+        tvStatus.text = "⏳ កំពុងបង្កើតសំឡេងខ្មែរឃ្លាទី ${seg.index}..."
         Thread {
             try {
-                if (seg.audioFile == null || !seg.audioFile!!.exists()) {
-                    val (_, dur) = parseTimeRangeSec(seg.time)
-                    val pcm = fetchGeminiTtsPcm(seg.kh, seg.character, seg.acting, dur)
-                    if (pcm.isEmpty()) {
-                        safeStatus("⚠️ មិនអាចបង្កើតសំឡេងឃ្លាទី ${seg.index} បានទេ")
-                        return@Thread
-                    }
-                    val wav = addWavHeader(pcm, 24000)
-                    val f = File(cacheDir, "seg_${seg.index}.wav")
-                    FileOutputStream(f).use { it.write(wav) }
-                    seg.audioFile = f
+                val audioFile = ensureSegmentAudio(seg)
+                if (audioFile == null) {
+                    safeStatus("⚠️ មិនអាចបង្កើតសំឡេងឃ្លាទី ${seg.index} បានទេ (សូមពិនិត្យអ៊ីនធឺណិត)")
+                    return@Thread
                 }
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
-                    try {
-                        tvStatus.text = "▶ កំពុងចាក់ឃ្លាទី ${seg.index}"
-                        mediaPlayer?.release()
-                        mediaPlayer = MediaPlayer().apply {
-                            setDataSource(seg.audioFile!!.absolutePath)
-                            setOnCompletionListener { tvStatus.text = "✅ ចាក់ចប់ឃ្លាទី ${seg.index}" }
-                            setOnErrorListener { _, _, _ ->
-                                tvStatus.text = "⚠️ Error ចាក់សំឡេងឃ្លាទី ${seg.index}"
-                                true
-                            }
-                            prepare()
-                            start()
-                        }
-                    } catch (e: Exception) {
-                        tvStatus.text = "Error ចាក់សំឡេង: ${e.message}"
+                    playAudioFile(audioFile, "▶ កំពុងចាក់ឃ្លាទី ${seg.index}") {
+                        tvStatus.text = "✅ ចាក់ចប់ឃ្លាទី ${seg.index}"
                     }
                 }
             } catch (e: Exception) { safeStatus("Error សំឡេង: ${e.message}") }
         }.start()
     }
 
+    private fun startKhmerPreview() {
+        try {
+            stopPreviewSync()
+            val exported = previewVideoFile
+            if (exported != null && exported.exists()) {
+                isPreviewMode = true
+                btnTabPreview.setBackgroundColor(Color.parseColor("#6D28D9"))
+                btnTabOriginal.setBackgroundColor(Color.parseColor("#161326"))
+                videoView.setVideoPath(exported.absolutePath)
+                videoView.start()
+                tvStatus.text = "🎧 កំពុងចាក់ Preview MP4 ខ្មែរ"
+                return
+            }
+
+            if (segments.isEmpty()) {
+                Toast.makeText(this, "សូមចុច '✨ បកប្រែ' ជាមុនសិន!", Toast.LENGTH_SHORT).show()
+                return
+            }
+
+            isPreviewMode = true
+            btnTabPreview.setBackgroundColor(Color.parseColor("#6D28D9"))
+            btnTabOriginal.setBackgroundColor(Color.parseColor("#161326"))
+            tvStatus.text = "⏳ កំពុងរៀបចំសំឡេងខ្មែរសម្រាប់ Preview..."
+
+            Thread {
+                var readyCount = 0
+                for (seg in segments) {
+                    safeStatus("⏳ កំពុងបង្កើតសំឡេងខ្មែរ ${seg.index}/${segments.size}...")
+                    if (ensureSegmentAudio(seg) != null) readyCount++
+                }
+                runOnUiThread {
+                    if (isFinishing || isDestroyed || !isPreviewMode) return@runOnUiThread
+                    if (readyCount == 0) {
+                        tvStatus.text = "⚠️ មិនអាចបង្កើតសំឡេងខ្មែរបានទេ (សូមពិនិត្យអ៊ីនធឺណិត)"
+                        return@runOnUiThread
+                    }
+                    val vUri = originalVideoUri
+                    if (vUri != null) {
+                        videoView.setVideoURI(vUri)
+                        videoView.start()
+                        val ticker = object : Runnable {
+                            override fun run() {
+                                if (!isPreviewMode || isFinishing || isDestroyed) return
+                                try {
+                                    if (videoView.isPlaying) {
+                                        val posMs = videoView.currentPosition
+                                        if (posMs < lastVideoPosMs) {
+                                            lastTriggeredSegmentIdx = -1
+                                        }
+                                        lastVideoPosMs = posMs
+                                        for (seg in segments) {
+                                            val (startSec, durSec) = parseTimeRangeSec(seg.time)
+                                            val startMs = (startSec * 1000f).toInt()
+                                            val endMs = ((startSec + durSec) * 1000f).toInt()
+                                            if (posMs in startMs..endMs && seg.index != lastTriggeredSegmentIdx) {
+                                                val af = seg.audioFile
+                                                if (af != null && af.exists()) {
+                                                    lastTriggeredSegmentIdx = seg.index
+                                                    playAudioFile(af, "🎧 Preview (ខ្មែរ) — ឃ្លាទី ${seg.index}/${segments.size}")
+                                                }
+                                                break
+                                            }
+                                        }
+                                    }
+                                } catch (_: Exception) {}
+                                previewHandler.postDelayed(this, 120)
+                            }
+                        }
+                        previewTicker = ticker
+                        previewHandler.post(ticker)
+                    } else {
+                        playSegmentsSequentially(0)
+                    }
+                }
+            }.start()
+        } catch (e: Exception) {
+            safeStatus("Preview Error: ${e.message}")
+        }
+    }
+
+    private fun playSegmentsSequentially(idx: Int) {
+        if (!isPreviewMode || isFinishing || isDestroyed || idx >= segments.size) {
+            if (isPreviewMode) tvStatus.text = "✅ ចាក់ Preview ខ្មែរចប់រួចរាល់"
+            return
+        }
+        val seg = segments[idx]
+        val af = seg.audioFile
+        if (af == null || !af.exists()) {
+            playSegmentsSequentially(idx + 1)
+            return
+        }
+        playAudioFile(af, "🎧 Preview (ខ្មែរ) — ឃ្លាទី ${seg.index}/${segments.size}") {
+            playSegmentsSequentially(idx + 1)
+        }
+    }
+
+    private fun fitDurationPcm(pcm: ByteArray, sampleRate: Int, targetDurationSec: Float): ByteArray {
+        val origSamples = pcm.size / 2
+        if (origSamples <= 0 || targetDurationSec <= 0.5f) return pcm
+        val origDurationSec = origSamples / sampleRate.toFloat()
+        if (origDurationSec <= targetDurationSec * 1.05f) return pcm
+        val speed = (origDurationSec / targetDurationSec).coerceIn(1.0f, 1.35f)
+        val newSamples = (origSamples / speed).toInt().coerceAtLeast(1)
+        val out = ByteArray(newSamples * 2)
+        for (i in 0 until newSamples) {
+            val srcIdx = (i * speed).toInt().coerceIn(0, origSamples - 1) * 2
+            out[i * 2] = pcm[srcIdx]
+            out[i * 2 + 1] = pcm[srcIdx + 1]
+        }
+        return out
+    }
+
+    private fun scalePcmVolume(pcm: ByteArray, gain: Float): ByteArray {
+        if (pcm.isEmpty()) return pcm
+        val out = ByteArray(pcm.size)
+        val inBuf = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+        val outBuf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until pcm.size / 2) {
+            val s = (inBuf.getShort(i * 2) * gain).toInt().coerceIn(-32768, 32767).toShort()
+            outBuf.putShort(i * 2, s)
+        }
+        return out
+    }
+
     private fun exportFullVideo(videoUri: Uri) {
         Thread {
             try {
-                val bgmPcm = try { extractAudioPcm(videoUri, 24000, keepVoice = false) } catch (_: Exception) { ByteArray(0) }
+                val rawBgm = try { decodeAudioToMonoPcm(videoUri, 24000) } catch (_: Exception) { ByteArray(0) }
+                val bgmPcm = scalePcmVolume(rawBgm, 0.18f)
                 val maxEndSec = segments.maxOfOrNull {
                     val (s, d) = parseTimeRangeSec(it.time)
                     s + d
                 } ?: 5f
-                val voiceBufferSize = maxOf(bgmPcm.size, ((maxEndSec + 1f) * 24000f).toInt() * 2)
+                val voiceBufferSize = maxOf(bgmPcm.size, ((maxEndSec + 2f) * 24000f).toInt() * 2)
                 val fullVoicePcm = ByteArray(voiceBufferSize)
                 var generatedCount = 0
 
                 for (seg in segments) {
-                    safeStatus("🎙️ កំពុងបញ្ចូលសំឡេងឃ្លាទី ${seg.index}/${segments.size}...")
+                    safeStatus("🎙️ កំពុងបង្កើត & បញ្ចូលសំឡេងឃ្លាទី ${seg.index}/${segments.size}...")
                     val (startSec, durSec) = parseTimeRangeSec(seg.time)
-                    val cachedFile = seg.audioFile
-                    val segPcm = if (cachedFile != null && cachedFile.exists() && cachedFile.length() > 44) {
-                        try {
-                            val raw = cachedFile.readBytes()
-                            if (raw.size > 44 && raw[0] == 'R'.code.toByte()) raw.copyOfRange(44, raw.size) else raw
-                        } catch (_: Exception) {
-                            fetchGeminiTtsPcm(seg.kh, seg.character, seg.acting, durSec)
-                        }
-                    } else {
-                        fetchGeminiTtsPcm(seg.kh, seg.character, seg.acting, durSec)
+                    val audioFile = ensureSegmentAudio(seg)
+                    if (audioFile == null || !audioFile.exists()) {
+                        safeStatus("⚠️ មិនអាចបង្កើតសំឡេងឃ្លាទី ${seg.index} បានទេ")
+                        return@Thread
                     }
+                    val decodedPcm = decodeAudioToMonoPcm(audioFile, 24000)
+                    val segPcm = fitDurationPcm(decodedPcm, 24000, durSec)
                     if (segPcm.isNotEmpty()) {
                         generatedCount++
                         val startByte = ((startSec * 24000).toInt() * 2).coerceIn(0, fullVoicePcm.size)
                         val copyLen = minOf(segPcm.size, fullVoicePcm.size - startByte)
                         if (copyLen > 0) System.arraycopy(segPcm, 0, fullVoicePcm, startByte, copyLen)
                     }
+                }
+
+                if (generatedCount == 0) {
+                    safeStatus("⚠️ មិនអាចបង្កើតសំឡេងឃ្លាណាមួយបានទេ")
+                    return@Thread
                 }
 
                 safeStatus("⏳ កំពុងផ្គុំសំឡេង & រូបភាពជា MP4...")
@@ -429,7 +690,120 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
     }
 
     private fun addWavHeader(pcm: ByteArray, sampleRate: Int): ByteArray { val h = ByteArray(44); val total = pcm.size + 36; val byteRate = sampleRate * 2; h[0]=82;h[1]=73;h[2]=70;h[3]=70; h[4]=(total and 0xff).toByte();h[5]=(total shr 8 and 0xff).toByte();h[6]=(total shr 16 and 0xff).toByte();h[7]=(total shr 24 and 0xff).toByte(); h[8]=87;h[9]=65;h[10]=86;h[11]=69;h[12]=102;h[13]=109;h[14]=116;h[15]=32; h[16]=16;h[20]=1;h[22]=1; h[24]=(sampleRate and 0xff).toByte();h[25]=(sampleRate shr 8 and 0xff).toByte();h[26]=(sampleRate shr 16 and 0xff).toByte();h[27]=(sampleRate shr 24 and 0xff).toByte(); h[28]=(byteRate and 0xff).toByte();h[29]=(byteRate shr 8 and 0xff).toByte();h[30]=(byteRate shr 16 and 0xff).toByte();h[31]=(byteRate shr 24 and 0xff).toByte(); h[32]=2;h[34]=16;h[36]=100;h[37]=97;h[38]=116;h[39]=97; h[40]=(pcm.size and 0xff).toByte();h[41]=(pcm.size shr 8 and 0xff).toByte();h[42]=(pcm.size shr 16 and 0xff).toByte();h[43]=(pcm.size shr 24 and 0xff).toByte(); return h + pcm }
-    private fun extractAudioPcm(uri: Uri, targetRate: Int, keepVoice: Boolean): ByteArray { val ext = MediaExtractor(); ext.setDataSource(this, uri, null); var track = -1; var fmt: MediaFormat? = null; for (i in 0 until ext.trackCount) { val f = ext.getTrackFormat(i); if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) { track = i; fmt = f; break } }; if (track == -1 || fmt == null) return ByteArray(0); ext.selectTrack(track); val dec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!); dec.configure(fmt, null, null, 0); dec.start(); val out = ByteArrayOutputStream(); val info = MediaCodec.BufferInfo(); var eos = false; while (!eos) { val inIdx = dec.dequeueInputBuffer(10000); if (inIdx >= 0) { val buf = dec.getInputBuffer(inIdx)!!; val sz = ext.readSampleData(buf, 0); if (sz < 0) { dec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM); eos = true } else { dec.queueInputBuffer(inIdx, 0, sz, ext.sampleTime, 0); ext.advance() } }; var outIdx = dec.dequeueOutputBuffer(info, 10000); while (outIdx >= 0) { val buf = dec.getOutputBuffer(outIdx)!!; val chunk = ByteArray(info.size); buf.get(chunk); buf.clear(); out.write(chunk); dec.releaseOutputBuffer(outIdx, false); outIdx = dec.dequeueOutputBuffer(info, 0) } }; dec.stop(); dec.release(); ext.release(); return out.toByteArray() }
+
+    private fun decodeAudioToMonoPcm(source: Any, targetRate: Int): ByteArray {
+        val ext = MediaExtractor()
+        var dec: MediaCodec? = null
+        try {
+            when (source) {
+                is File -> ext.setDataSource(source.absolutePath)
+                is Uri -> ext.setDataSource(this, source, null)
+                else -> return ByteArray(0)
+            }
+            var track = -1
+            var fmt: MediaFormat? = null
+            for (i in 0 until ext.trackCount) {
+                val f = ext.getTrackFormat(i)
+                if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
+                    track = i
+                    fmt = f
+                    break
+                }
+            }
+            if (track == -1 || fmt == null) return ByteArray(0)
+            ext.selectTrack(track)
+
+            var srcRate = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else targetRate
+            var channels = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 1
+
+            dec = MediaCodec.createDecoderByType(fmt.getString(MediaFormat.KEY_MIME)!!)
+            dec.configure(fmt, null, null, 0)
+            dec.start()
+
+            val out = ByteArrayOutputStream()
+            val info = MediaCodec.BufferInfo()
+            var inputEos = false
+            var outputEos = false
+            while (!outputEos) {
+                if (!inputEos) {
+                    val inIdx = dec.dequeueInputBuffer(10000)
+                    if (inIdx >= 0) {
+                        val buf = dec.getInputBuffer(inIdx)!!
+                        val sz = ext.readSampleData(buf, 0)
+                        if (sz < 0) {
+                            dec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputEos = true
+                        } else {
+                            dec.queueInputBuffer(inIdx, 0, sz, ext.sampleTime, 0)
+                            ext.advance()
+                        }
+                    }
+                }
+                var outIdx = dec.dequeueOutputBuffer(info, 10000)
+                while (outIdx >= 0 || outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val of = dec.outputFormat
+                        if (of.containsKey(MediaFormat.KEY_SAMPLE_RATE)) srcRate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        if (of.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) channels = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    } else if (outIdx >= 0) {
+                        val buf = dec.getOutputBuffer(outIdx)!!
+                        if (info.size > 0) {
+                            buf.position(info.offset)
+                            buf.limit(info.offset + info.size)
+                            val chunk = ByteArray(info.size)
+                            buf.get(chunk)
+                            out.write(chunk)
+                        }
+                        dec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputEos = true
+                            break
+                        }
+                    }
+                    outIdx = dec.dequeueOutputBuffer(info, 0)
+                }
+            }
+
+            val raw = out.toByteArray()
+            if (raw.isEmpty()) return raw
+
+            val ch = channels.coerceAtLeast(1)
+            val frameCount = raw.size / (2 * ch)
+            if (frameCount <= 0) return ByteArray(0)
+            val inBuf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
+            val mono = ShortArray(frameCount)
+            for (i in 0 until frameCount) {
+                var sum = 0
+                for (c in 0 until ch) {
+                    sum += inBuf.getShort((i * ch + c) * 2).toInt()
+                }
+                mono[i] = (sum / ch).toShort()
+            }
+
+            if (srcRate == targetRate) {
+                val res = ByteArray(frameCount * 2)
+                ByteBuffer.wrap(res).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(mono)
+                return res
+            }
+
+            val outFrames = ((frameCount.toLong() * targetRate) / srcRate).toInt().coerceAtLeast(1)
+            val res = ByteArray(outFrames * 2)
+            val resBuf = ByteBuffer.wrap(res).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in 0 until outFrames) {
+                val srcPos = i.toDouble() * srcRate / targetRate
+                val i0 = srcPos.toInt().coerceIn(0, frameCount - 1)
+                val i1 = (i0 + 1).coerceIn(0, frameCount - 1)
+                val frac = srcPos - i0
+                val sample = (mono[i0] * (1.0 - frac) + mono[i1] * frac).toInt().coerceIn(-32768, 32767).toShort()
+                resBuf.putShort(i * 2, sample)
+            }
+            return res
+        } finally {
+            try { dec?.stop() } catch (_: Exception) {}
+            try { dec?.release() } catch (_: Exception) {}
+            try { ext.release() } catch (_: Exception) {}
+        }
+    }
     private fun mixPcmAudio(bgm: ByteArray, voice: ByteArray): ByteArray {
         val maxLen = maxOf(bgm.size, voice.size); val res = ByteArray(maxLen)
         val bBuf = ByteBuffer.wrap(bgm).order(ByteOrder.LITTLE_ENDIAN); val vBuf = ByteBuffer.wrap(voice).order(ByteOrder.LITTLE_ENDIAN); val rBuf = ByteBuffer.wrap(res).order(ByteOrder.LITTLE_ENDIAN)
@@ -444,13 +818,19 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
     private fun encodePcmToAac(pcm: ByteArray, rate: Int, outFile: File) {
         val format = MediaFormat.createAudioFormat(MediaFormat.MIMETYPE_AUDIO_AAC, rate, 1).apply { setInteger(MediaFormat.KEY_AAC_PROFILE, MediaCodecInfo.CodecProfileLevel.AACObjectLC); setInteger(MediaFormat.KEY_BIT_RATE, 96000) }
         val encoder = MediaCodec.createEncoderByType(MediaFormat.MIMETYPE_AUDIO_AAC); encoder.configure(format, null, null, MediaCodec.CONFIGURE_FLAG_ENCODE); encoder.start()
-        val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4); var trackIdx = -1; var started = false; val info = MediaCodec.BufferInfo(); var offset = 0; var pts = 0L; var done = false
+        val muxer = MediaMuxer(outFile.absolutePath, MediaMuxer.OutputFormat.MUXER_OUTPUT_MPEG_4); var trackIdx = -1; var started = false; val info = MediaCodec.BufferInfo(); var offset = 0; var pts = 0L; var inputDone = false; var done = false
         while (!done) {
-            val inIdx = encoder.dequeueInputBuffer(10000)
-            if (inIdx >= 0) {
-                val buf = encoder.getInputBuffer(inIdx)!!; buf.clear()
-                if (offset >= pcm.size) encoder.queueInputBuffer(inIdx, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
-                else { val len = min(buf.remaining(), pcm.size - offset); buf.put(pcm, offset, len); encoder.queueInputBuffer(inIdx, 0, len, pts, 0); offset += len; pts += (len / 2) * 1_000_000L / rate }
+            if (!inputDone) {
+                val inIdx = encoder.dequeueInputBuffer(10000)
+                if (inIdx >= 0) {
+                    val buf = encoder.getInputBuffer(inIdx)!!; buf.clear()
+                    if (offset >= pcm.size) {
+                        encoder.queueInputBuffer(inIdx, 0, 0, pts, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                        inputDone = true
+                    } else {
+                        val len = min(buf.remaining(), pcm.size - offset); buf.put(pcm, offset, len); encoder.queueInputBuffer(inIdx, 0, len, pts, 0); offset += len; pts += (len / 2) * 1_000_000L / rate
+                    }
+                }
             }
             var outIdx = encoder.dequeueOutputBuffer(info, 10000)
             while (outIdx >= 0) {
@@ -490,7 +870,8 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
         return false
     }
 
-    private fun checkForUpdates() {
+    private fun checkForUpdates(manual: Boolean = false) {
+        if (manual) safeStatus("⏳ កំពុងពិនិត្យកំណែថ្មី...")
         Thread {
             try {
                 val url = URL("https://api.github.com/repos/hormphearon557-collab/Khmer-AI-Dubber/releases/latest")
@@ -501,15 +882,24 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                     connectTimeout = 8000
                     readTimeout = 8000
                 }
-                if (conn.responseCode !in 200..299) return@Thread
+                if (conn.responseCode !in 200..299) {
+                    if (manual) safeStatus("⚠️ មិនអាចពិនិត្យកំណែថ្មីបានទេ (HTTP ${conn.responseCode})")
+                    return@Thread
+                }
                 val body = BufferedReader(InputStreamReader(conn.inputStream, "UTF-8")).use { it.readText() }
                 val json = JSONObject(body)
                 val latestTag = json.optString("tag_name", "").trim()
-                if (latestTag.isEmpty()) return@Thread
+                if (latestTag.isEmpty()) {
+                    if (manual) safeStatus("⚠️ រកមិនឃើញព័ត៌មានកំណែថ្មីទេ")
+                    return@Thread
+                }
 
                 val pInfo = packageManager.getPackageInfo(packageName, 0)
                 val currentVersion = pInfo.versionName ?: "1.0.0"
-                if (!isNewerVersion(latestTag, currentVersion)) return@Thread
+                if (!isNewerVersion(latestTag, currentVersion)) {
+                    if (manual) safeStatus("✅ អ្នកកំពុងប្រើកំណែថ្មីបំផុតហើយ (v${currentVersion.removePrefix("v")})")
+                    return@Thread
+                }
 
                 val assets = json.optJSONArray("assets") ?: return@Thread
                 var apkUrl: String? = null
@@ -520,7 +910,10 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                         if (apkUrl.isNotEmpty()) break
                     }
                 }
-                if (apkUrl.isNullOrEmpty()) return@Thread
+                if (apkUrl.isNullOrEmpty()) {
+                    if (manual) safeStatus("⚠️ រកមិនឃើញឯកសារ APK ក្នុងកំណែថ្មីទេ")
+                    return@Thread
+                }
 
                 val notes = json.optString("body", "").trim()
                 val downloadUrl = apkUrl
@@ -534,6 +927,7 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                     AlertDialog.Builder(this)
                         .setTitle("មានកំណែថ្មី (Update Available)")
                         .setMessage(msg)
+                        .setCancelable(false)
                         .setPositiveButton("Update Now") { _, _ ->
                             downloadAndInstallApk(downloadUrl)
                         }
@@ -541,7 +935,7 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                         .show()
                 }
             } catch (_: Exception) {
-                // Ignore update check errors when offline or rate-limited
+                if (manual) safeStatus("⚠️ មិនអាចពិនិត្យកំណែថ្មីបានទេ (សូមពិនិត្យអ៊ីនធឺណិត)")
             }
         }.start()
     }
@@ -633,8 +1027,7 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
     }
 
     override fun onDestroy() {
-        try { mediaPlayer?.release() } catch (_: Exception) {}
-        mediaPlayer = null
+        stopPreviewSync()
         super.onDestroy()
     }
 }
