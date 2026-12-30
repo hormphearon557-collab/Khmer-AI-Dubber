@@ -1,10 +1,35 @@
 plugins { id 'com.android.application'; id 'org.jetbrains.kotlin.android' }
 def vCode = project.hasProperty('versionCode') ? project.property('versionCode').toInteger() : 1
 def vName = project.hasProperty('versionName') ? project.property('versionName').toString() : "1.0.0"
+def ksFile = System.getenv("KEYSTORE_FILE")
+def hasPersistentKs = ksFile != null && !ksFile.trim().isEmpty() && file(ksFile.trim()).exists()
 android {
     namespace 'com.khmer.dub'
     compileSdk 34
     defaultConfig { applicationId "com.khmer.dub"; minSdk 24; targetSdk 34; versionCode vCode; versionName vName }
+    signingConfigs {
+        if (hasPersistentKs) {
+            persistent {
+                storeFile file(ksFile.trim())
+                storeType "PKCS12"
+                storePassword System.getenv("KEYSTORE_PASSWORD")?.trim()
+                keyAlias System.getenv("KEY_ALIAS")?.trim()
+                keyPassword System.getenv("KEY_PASSWORD")?.trim()
+            }
+        }
+    }
+    buildTypes {
+        debug {
+            if (hasPersistentKs) {
+                signingConfig signingConfigs.persistent
+            }
+        }
+        release {
+            if (hasPersistentKs) {
+                signingConfig signingConfigs.persistent
+            }
+        }
+    }
     compileOptions { sourceCompatibility JavaVersion.VERSION_17; targetCompatibility JavaVersion.VERSION_17 }
     kotlinOptions { jvmTarget = '17' }
 }
