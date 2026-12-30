@@ -122,99 +122,33 @@
 
     <LinearLayout
         android:layout_width="match_parent"
-        android:layout_height="wrap_content"
+        android:layout_height="38dp"
         android:orientation="horizontal"
         android:layout_marginBottom="8dp">
 
-        <LinearLayout
-            android:id="@+id/cardVoiceAi"
+        <Button
+            android:id="@+id/btnVoiceAi"
             android:layout_width="0dp"
-            android:layout_height="wrap_content"
+            android:layout_height="match_parent"
             android:layout_weight="1"
-            android:orientation="vertical"
-            android:background="#312E81"
-            android:padding="8dp"
-            android:layout_marginEnd="4dp"
-            android:clickable="true"
-            android:focusable="true">
-            <TextView
-                android:id="@+id/tvVoiceAiTitle"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="🤖 សំឡេង AI"
-                android:textColor="#FFFFFF"
-                android:textSize="12sp"
-                android:textStyle="bold"
-                android:maxLines="1"
-                android:ellipsize="end"/>
-            <TextView
-                android:id="@+id/tvVoiceAiInfo"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="លំនាំដើម (Default)"
-                android:textColor="#CBD5E1"
-                android:textSize="10sp"
-                android:maxLines="1"
-                android:ellipsize="end"
-                android:layout_marginTop="2dp"
-                android:layout_marginBottom="4dp"/>
-            <Button
-                android:id="@+id/btnUploadVoiceAi"
-                android:layout_width="match_parent"
-                android:layout_height="30dp"
-                android:minHeight="0dp"
-                android:paddingTop="0dp"
-                android:paddingBottom="0dp"
-                android:text="+ ដាក់វីដេអូគំរូ"
-                android:textSize="10sp"
-                android:backgroundTint="#4C1D95"
-                android:textColor="#FFFFFF"/>
-        </LinearLayout>
+            android:text="🤖 សំឡេង AI"
+            android:textSize="12sp"
+            android:textStyle="bold"
+            android:backgroundTint="#312E81"
+            android:textColor="#FFFFFF"
+            android:layout_marginEnd="4dp"/>
 
-        <LinearLayout
-            android:id="@+id/cardVoiceHuman"
+        <Button
+            android:id="@+id/btnVoiceHuman"
             android:layout_width="0dp"
-            android:layout_height="wrap_content"
+            android:layout_height="match_parent"
             android:layout_weight="1"
-            android:orientation="vertical"
-            android:background="#161326"
-            android:padding="8dp"
-            android:layout_marginStart="4dp"
-            android:clickable="true"
-            android:focusable="true">
-            <TextView
-                android:id="@+id/tvVoiceHumanTitle"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="🎙️ សំឡេងមនុស្សពិត"
-                android:textColor="#94A3B8"
-                android:textSize="12sp"
-                android:textStyle="bold"
-                android:maxLines="1"
-                android:ellipsize="end"/>
-            <TextView
-                android:id="@+id/tvVoiceHumanInfo"
-                android:layout_width="match_parent"
-                android:layout_height="wrap_content"
-                android:text="មិនទាន់មានគំរូ"
-                android:textColor="#64748B"
-                android:textSize="10sp"
-                android:maxLines="1"
-                android:ellipsize="end"
-                android:layout_marginTop="2dp"
-                android:layout_marginBottom="4dp"/>
-            <Button
-                android:id="@+id/btnUploadVoiceHuman"
-                android:layout_width="match_parent"
-                android:layout_height="30dp"
-                android:minHeight="0dp"
-                android:paddingTop="0dp"
-                android:paddingBottom="0dp"
-                android:text="+ ដាក់វីដេអូគំរូ"
-                android:textSize="10sp"
-                android:backgroundTint="#251F42"
-                android:textColor="#E2E8F0"/>
-        </LinearLayout>
+            android:text="🎙️ សំឡេងមនុស្សពិត"
+            android:textSize="12sp"
+            android:textStyle="bold"
+            android:backgroundTint="#161326"
+            android:textColor="#94A3B8"
+            android:layout_marginStart="4dp"/>
     </LinearLayout>
 
     <ScrollView
@@ -227,4 +161,33 @@
             android:layout_height="wrap_content"
             android:orientation="vertical"/>
     </ScrollView>
+
+    <LinearLayout
+        android:layout_width="match_parent"
+        android:layout_height="wrap_content"
+        android:orientation="vertical"
+        android:background="#161326"
+        android:paddingLeft="10dp"
+        android:paddingRight="10dp"
+        android:paddingTop="6dp"
+        android:paddingBottom="6dp"
+        android:layout_marginTop="6dp">
+        <TextView
+            android:id="@+id/tvVoiceSpeed"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:text="ល្បឿនសំឡេង: 1.0x"
+            android:textColor="#E2E8F0"
+            android:textSize="12sp"
+            android:textStyle="bold"
+            android:layout_marginBottom="2dp"/>
+        <SeekBar
+            android:id="@+id/seekVoiceSpeed"
+            android:layout_width="match_parent"
+            android:layout_height="wrap_content"
+            android:max="30"
+            android:progress="10"
+            android:progressTint="#8B5CF6"
+            android:thumbTint="#A78BFA"/>
+    </LinearLayout>
 </LinearLayout>

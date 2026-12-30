@@ -11,7 +11,6 @@ import android.os.Bundle
 import android.os.Environment
 import android.os.Handler
 import android.os.Looper
-import android.provider.OpenableColumns
 import android.provider.Settings
 import android.util.Base64
 import android.view.LayoutInflater
@@ -26,27 +25,21 @@ import java.net.URL
 import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.util.Locale
+import kotlin.math.PI
+import kotlin.math.cos
 import kotlin.math.min
 
 data class DubSegment(val index: Int, val time: String, val src: String, var kh: String, var character: String = "FEMALE", var acting: String = "និយាយធម្មជាតិ", var audioFile: File? = null)
 
 data class VoiceProfile(
     val slot: Int,
-    var filePath: String? = null,
-    var mimeType: String? = null,
-    var displayName: String? = null,
-    var prebuiltVoice: String? = null,
-    var pitchFactor: Float = 1.0f,
-    var speedFactor: Float = 1.0f,
-    var toneStyle: String = "",
-    var summary: String = ""
-) {
-    fun hasSample(): Boolean {
-        val p = filePath ?: return false
-        val f = File(p)
-        return f.exists() && f.length() > 0L
-    }
-}
+    val label: String,
+    val prebuiltVoice: String,
+    val pitchFactor: Float,
+    val speedFactor: Float,
+    val toneStyle: String
+)
 
 class MainActivity : AppCompatActivity() {
 
@@ -56,14 +49,10 @@ class MainActivity : AppCompatActivity() {
     private lateinit var llSegments: LinearLayout
     private lateinit var btnTabOriginal: Button
     private lateinit var btnTabPreview: Button
-    private lateinit var cardVoiceAi: LinearLayout
-    private lateinit var cardVoiceHuman: LinearLayout
-    private lateinit var tvVoiceAiTitle: TextView
-    private lateinit var tvVoiceAiInfo: TextView
-    private lateinit var btnUploadVoiceAi: Button
-    private lateinit var tvVoiceHumanTitle: TextView
-    private lateinit var tvVoiceHumanInfo: TextView
-    private lateinit var btnUploadVoiceHuman: Button
+    private lateinit var btnVoiceAi: Button
+    private lateinit var btnVoiceHuman: Button
+    private lateinit var tvVoiceSpeed: TextView
+    private lateinit var seekVoiceSpeed: SeekBar
 
     private var originalVideoUri: Uri? = null
     private var previewVideoFile: File? = null
@@ -76,8 +65,28 @@ class MainActivity : AppCompatActivity() {
     private var lastVideoPosMs = -1
 
     private var activeVoiceSlot = 1
-    private val voiceProfiles = mutableMapOf(1 to VoiceProfile(1), 2 to VoiceProfile(2))
+    private var voiceSpeed = 1.0f
     private val prefs by lazy { getSharedPreferences("khmer_dub_prefs", MODE_PRIVATE) }
+
+    // Tuned from the two attached reference videos
+    private val voiceProfiles = mapOf(
+        1 to VoiceProfile(
+            slot = 1,
+            label = "🤖 សំឡេង AI",
+            prebuiltVoice = "Fenrir",
+            pitchFactor = 0.98f,
+            speedFactor = 1.05f,
+            toneStyle = "សំឡេងស្រទន់ ស្វាហាប់ និងលេងសើចបន្តិច បែបបុរសវ័យក្មេង"
+        ),
+        2 to VoiceProfile(
+            slot = 2,
+            label = "🎙️ សំឡេងមនុស្សពិត",
+            prebuiltVoice = "Kore",
+            pitchFactor = 1.05f,
+            speedFactor = 1.00f,
+            toneStyle = "សំឡេងស្ត្រីវ័យក្មេង ស្រទន់ រួសរាយរាក់ទាក់ និងមានភាពរហ័សរហួន"
+        )
+    )
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -88,22 +97,40 @@ class MainActivity : AppCompatActivity() {
         llSegments = findViewById(R.id.llSegments)
         btnTabOriginal = findViewById(R.id.btnTabOriginal)
         btnTabPreview = findViewById(R.id.btnTabPreview)
-        cardVoiceAi = findViewById(R.id.cardVoiceAi)
-        cardVoiceHuman = findViewById(R.id.cardVoiceHuman)
-        tvVoiceAiTitle = findViewById(R.id.tvVoiceAiTitle)
-        tvVoiceAiInfo = findViewById(R.id.tvVoiceAiInfo)
-        btnUploadVoiceAi = findViewById(R.id.btnUploadVoiceAi)
-        tvVoiceHumanTitle = findViewById(R.id.tvVoiceHumanTitle)
-        tvVoiceHumanInfo = findViewById(R.id.tvVoiceHumanInfo)
-        btnUploadVoiceHuman = findViewById(R.id.btnUploadVoiceHuman)
+        btnVoiceAi = findViewById(R.id.btnVoiceAi)
+        btnVoiceHuman = findViewById(R.id.btnVoiceHuman)
+        tvVoiceSpeed = findViewById(R.id.tvVoiceSpeed)
+        seekVoiceSpeed = findViewById(R.id.seekVoiceSpeed)
 
-        loadVoiceProfiles()
+        activeVoiceSlot = prefs.getInt("active_voice_slot", 1).coerceIn(1, 2)
+        voiceSpeed = prefs.getFloat("voice_speed", 1.0f).coerceIn(0.5f, 2.0f)
+        seekVoiceSpeed.progress = ((voiceSpeed - 0.5f) / 0.05f).toInt().coerceIn(0, 30)
+        tvVoiceSpeed.text = "ល្បឿនសំឡេង: ${formatSpeed(voiceSpeed)}"
         updateVoiceSelectorUi()
 
-        cardVoiceAi.setOnClickListener { selectVoiceProfile(1) }
-        cardVoiceHuman.setOnClickListener { selectVoiceProfile(2) }
-        btnUploadVoiceAi.setOnClickListener { openVoiceSamplePicker(1) }
-        btnUploadVoiceHuman.setOnClickListener { openVoiceSamplePicker(2) }
+        btnVoiceAi.setOnClickListener { selectVoiceProfile(1) }
+        btnVoiceHuman.setOnClickListener { selectVoiceProfile(2) }
+
+        seekVoiceSpeed.setOnSeekBarChangeListener(object : SeekBar.OnSeekBarChangeListener {
+            override fun onProgressChanged(seekBar: SeekBar?, progress: Int, fromUser: Boolean) {
+                voiceSpeed = (0.5f + progress * 0.05f).coerceIn(0.5f, 2.0f)
+                tvVoiceSpeed.text = "ល្បឿនសំឡេង: ${formatSpeed(voiceSpeed)}"
+                if (fromUser) {
+                    previewVideoFile = null
+                    try {
+                        mediaPlayer?.let { mp ->
+                            if (mp.isPlaying && Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                                mp.playbackParams = mp.playbackParams.setSpeed(voiceSpeed).setPitch(1.0f)
+                            }
+                        }
+                    } catch (_: Exception) {}
+                }
+            }
+            override fun onStartTrackingTouch(seekBar: SeekBar?) {}
+            override fun onStopTrackingTouch(seekBar: SeekBar?) {
+                prefs.edit().putFloat("voice_speed", voiceSpeed).apply()
+            }
+        })
 
         videoView.setOnPreparedListener { mp ->
             try {
@@ -169,77 +196,25 @@ class MainActivity : AppCompatActivity() {
     override fun onActivityResult(req: Int, res: Int, data: Intent?) {
         super.onActivityResult(req, res, data)
         try {
-            if (res == Activity.RESULT_OK && data?.data != null) {
-                val uri = data.data!!
-                when (req) {
-                    1002 -> {
-                        originalVideoUri = uri
-                        previewVideoFile = null
-                        videoView.setVideoURI(originalVideoUri)
-                        videoView.start()
-                        tvStatus.text = "✅ បានបញ្ចូលវីដេអូ! ចុច '✨ បកប្រែ' ដើម្បីបំបែកឃ្លា"
-                    }
-                    1003 -> importAndAnalyzeVoiceSample(1, uri)
-                    1004 -> importAndAnalyzeVoiceSample(2, uri)
-                }
+            if (req == 1002 && res == Activity.RESULT_OK && data?.data != null) {
+                originalVideoUri = data.data!!
+                previewVideoFile = null
+                videoView.setVideoURI(originalVideoUri)
+                videoView.start()
+                tvStatus.text = "✅ បានបញ្ចូលវីដេអូ! ចុច '✨ បកប្រែ' ដើម្បីបំបែកឃ្លា"
             }
         } catch (e: Exception) {
             safeStatus("Error loading video: ${e.message}")
         }
     }
 
-    private fun openVoiceSamplePicker(slot: Int) {
-        try {
-            val intent = Intent(Intent.ACTION_GET_CONTENT).apply {
-                type = "*/*"
-                putExtra(Intent.EXTRA_MIME_TYPES, arrayOf("video/*", "audio/*"))
-                addCategory(Intent.CATEGORY_OPENABLE)
-            }
-            startActivityForResult(intent, if (slot == 1) 1003 else 1004)
-        } catch (e: Exception) {
-            safeStatus("Error opening voice picker: ${e.message}")
+    private fun formatSpeed(speed: Float): String {
+        val rounded = (Math.round(speed * 100f) / 100f)
+        return if ((Math.round(rounded * 100) % 10) == 0) {
+            String.format(Locale.US, "%.1fx", rounded)
+        } else {
+            String.format(Locale.US, "%.2fx", rounded)
         }
-    }
-
-    private fun loadVoiceProfiles() {
-        activeVoiceSlot = prefs.getInt("active_voice_slot", 1).coerceIn(1, 2)
-        for (slot in 1..2) {
-            val profile = VoiceProfile(slot)
-            val savedPath = prefs.getString("voice_${slot}_file_path", null)
-            if (!savedPath.isNullOrEmpty() && File(savedPath).exists()) {
-                profile.filePath = savedPath
-                profile.mimeType = prefs.getString("voice_${slot}_mime_type", "video/mp4")
-                profile.displayName = prefs.getString("voice_${slot}_display_name", null)
-                val analysisStr = prefs.getString("voice_${slot}_analysis_json", null)
-                if (!analysisStr.isNullOrEmpty()) {
-                    try {
-                        val obj = JSONObject(analysisStr)
-                        profile.prebuiltVoice = obj.optString("prebuiltVoice", "").takeIf { it.isNotEmpty() }
-                        profile.pitchFactor = obj.optDouble("pitchFactor", 1.0).toFloat().coerceIn(0.75f, 1.30f)
-                        profile.speedFactor = obj.optDouble("speedFactor", 1.0).toFloat().coerceIn(0.85f, 1.25f)
-                        profile.toneStyle = obj.optString("toneStyle", "")
-                        profile.summary = obj.optString("summary", "")
-                    } catch (_: Exception) {}
-                }
-            }
-            voiceProfiles[slot] = profile
-        }
-    }
-
-    private fun saveVoiceProfile(profile: VoiceProfile) {
-        val analysisJson = JSONObject().apply {
-            put("prebuiltVoice", profile.prebuiltVoice ?: "")
-            put("pitchFactor", profile.pitchFactor.toDouble())
-            put("speedFactor", profile.speedFactor.toDouble())
-            put("toneStyle", profile.toneStyle)
-            put("summary", profile.summary)
-        }.toString()
-        prefs.edit()
-            .putString("voice_${profile.slot}_file_path", profile.filePath)
-            .putString("voice_${profile.slot}_mime_type", profile.mimeType)
-            .putString("voice_${profile.slot}_display_name", profile.displayName)
-            .putString("voice_${profile.slot}_analysis_json", analysisJson)
-            .apply()
     }
 
     private fun invalidateSegmentAudioCache() {
@@ -259,198 +234,15 @@ class MainActivity : AppCompatActivity() {
         }
         updateVoiceSelectorUi()
         val p = voiceProfiles[activeVoiceSlot]
-        val label = if (activeVoiceSlot == 1) "🤖 សំឡេង AI" else "🎙️ សំឡេងមនុស្សពិត"
-        val detail = when {
-            p?.hasSample() == true && p.summary.isNotEmpty() -> p.summary
-            p?.hasSample() == true -> p.displayName ?: "មានគំរូ"
-            activeVoiceSlot == 1 -> "លំនាំដើម (Default)"
-            else -> "មិនទាន់មានគំរូ — សូមចុច '+ ដាក់វីដេអូគំរូ'"
-        }
-        safeStatus("🔊 បានជ្រើសរើស $label ($detail)")
+        safeStatus("🔊 បានជ្រើសរើស ${p?.label ?: ""}")
     }
 
     private fun updateVoiceSelectorUi() {
         val aiActive = activeVoiceSlot == 1
-        cardVoiceAi.setBackgroundColor(Color.parseColor(if (aiActive) "#312E81" else "#161326"))
-        cardVoiceHuman.setBackgroundColor(Color.parseColor(if (!aiActive) "#312E81" else "#161326"))
-
-        tvVoiceAiTitle.setTextColor(Color.parseColor(if (aiActive) "#FFFFFF" else "#94A3B8"))
-        tvVoiceHumanTitle.setTextColor(Color.parseColor(if (!aiActive) "#FFFFFF" else "#94A3B8"))
-
-        btnUploadVoiceAi.setBackgroundColor(Color.parseColor(if (aiActive) "#6D28D9" else "#251F42"))
-        btnUploadVoiceHuman.setBackgroundColor(Color.parseColor(if (!aiActive) "#6D28D9" else "#251F42"))
-
-        val aiProfile = voiceProfiles[1]
-        tvVoiceAiInfo.text = when {
-            aiProfile?.hasSample() == true && aiProfile.summary.isNotEmpty() -> "✅ ${aiProfile.summary}"
-            aiProfile?.hasSample() == true -> "✅ ${aiProfile.displayName ?: "មានគំរូ"}"
-            else -> "លំនាំដើម (Default)"
-        }
-        tvVoiceAiInfo.setTextColor(Color.parseColor(if (aiProfile?.hasSample() == true) "#34D399" else "#CBD5E1"))
-
-        val humanProfile = voiceProfiles[2]
-        tvVoiceHumanInfo.text = when {
-            humanProfile?.hasSample() == true && humanProfile.summary.isNotEmpty() -> "✅ ${humanProfile.summary}"
-            humanProfile?.hasSample() == true -> "✅ ${humanProfile.displayName ?: "មានគំរូ"}"
-            else -> "មិនទាន់មានគំរូ"
-        }
-        tvVoiceHumanInfo.setTextColor(Color.parseColor(if (humanProfile?.hasSample() == true) "#34D399" else "#94A3B8"))
-    }
-
-    private fun resolveDisplayName(uri: Uri): String {
-        try {
-            contentResolver.query(uri, arrayOf(OpenableColumns.DISPLAY_NAME), null, null, null)?.use { cursor ->
-                if (cursor.moveToFirst()) {
-                    val idx = cursor.getColumnIndex(OpenableColumns.DISPLAY_NAME)
-                    if (idx >= 0) {
-                        val name = cursor.getString(idx)
-                        if (!name.isNullOrBlank()) return name
-                    }
-                }
-            }
-        } catch (_: Exception) {}
-        return uri.lastPathSegment?.substringAfterLast('/') ?: "sample_media"
-    }
-
-    private fun resolveMimeType(uri: Uri, displayName: String): String {
-        val fromResolver = contentResolver.getType(uri)
-        if (!fromResolver.isNullOrBlank() && fromResolver != "application/octet-stream") return fromResolver
-        val lower = displayName.lowercase()
-        return when {
-            lower.endsWith(".mp3") -> "audio/mpeg"
-            lower.endsWith(".wav") -> "audio/wav"
-            lower.endsWith(".m4a") -> "audio/mp4"
-            lower.endsWith(".aac") -> "audio/aac"
-            lower.endsWith(".ogg") -> "audio/ogg"
-            lower.endsWith(".webm") -> "video/webm"
-            lower.endsWith(".mov") -> "video/quicktime"
-            else -> "video/mp4"
-        }
-    }
-
-    private fun importAndAnalyzeVoiceSample(slot: Int, uri: Uri) {
-        val slotLabel = if (slot == 1) "🤖 សំឡេង AI" else "🎙️ សំឡេងមនុស្សពិត"
-        safeStatus("⏳ កំពុងរក្សាទុក & វិភាគសំឡេងគំរូសម្រាប់ $slotLabel...")
-        Thread {
-            try {
-                val dir = File(filesDir, "voice_profiles").apply { mkdirs() }
-                val destFile = File(dir, "voice_slot_$slot.bin")
-                contentResolver.openInputStream(uri)?.use { input ->
-                    FileOutputStream(destFile).use { output ->
-                        input.copyTo(output)
-                    }
-                } ?: run {
-                    safeStatus("⚠️ មិនអាចអានឯកសារគំរូបានទេ")
-                    return@Thread
-                }
-
-                val displayName = resolveDisplayName(uri)
-                val mimeType = resolveMimeType(uri, displayName)
-
-                val upConn = (URL("https://${apiHost()}/upload/v1beta/files?uploadType=media&key=$API_KEY").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    setRequestProperty("X-Goog-Upload-Protocol", "raw")
-                    setRequestProperty("Content-Type", mimeType)
-                    connectTimeout = 20000
-                    readTimeout = 60000
-                    doOutput = true
-                }
-                FileInputStream(destFile).use { input ->
-                    upConn.outputStream.use { output -> input.copyTo(output) }
-                }
-                val upCode = upConn.responseCode
-                val upRes = BufferedReader(InputStreamReader(if (upCode in 200..299) upConn.inputStream else upConn.errorStream, "UTF-8")).readText()
-                upConn.disconnect()
-                if (upCode !in 200..299) {
-                    safeStatus("⚠️ Upload គំរូបរាជ័យ ($upCode)")
-                    return@Thread
-                }
-                val fileUri = JSONObject(upRes).getJSONObject("file").getString("uri")
-
-                val prompt = """
-                    Analyze the main speaker's voice in this video/audio sample for Khmer voice-matched dubbing.
-                    Return ONLY a single JSON object (no markdown) with these keys:
-                    - "gender": "MALE" or "FEMALE"
-                    - "ageGroup": "YOUNG", "ADULT", or "ELDER"
-                    - "prebuiltVoice": choose the closest match from ["Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr"] where Puck=warm energetic male, Charon=deep mature male, Fenrir=strong expressive male, Orus=calm clear male, Aoede=warm expressive female, Kore=clear mature female, Leda=youthful light female, Zephyr=bright natural female.
-                    - "pitchFactor": float between 0.78 and 1.25 (1.0 is neutral, <1.0 deeper, >1.0 higher) to match the speaker's vocal pitch.
-                    - "speedFactor": float between 0.88 and 1.18 (1.0 is normal speaking pace).
-                    - "toneStyle": concise Khmer description of the speaker's voice timbre, emotion, and cadence (e.g. "សំឡេងធ្ងន់ ម៉ឺងម៉ាត់ ច្បាស់លាស់" or "សំឡេងស្រទន់ ផ្អែមល្ហែម ធម្មជាតិ").
-                    - "summary": very short 2-4 word Khmer label for UI (e.g. "ប្រុស សំឡេងធ្ងន់" or "ស្រី ស្រទន់").
-                """.trimIndent()
-
-                val fd = JSONObject().put("mime_type", mimeType as Any).put("file_uri", fileUri as Any)
-                val parts = JSONArray()
-                    .put(JSONObject().put("file_data", fd as Any))
-                    .put(JSONObject().put("text", prompt as Any))
-                val payload = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", parts as Any)))
-
-                val conn = (URL("https://${apiHost()}/v1beta/models/gemini-3.5-flash-lite:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                    connectTimeout = 20000
-                    readTimeout = 60000
-                    doOutput = true
-                }
-                OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payload.toString()) }
-                val codeRes = conn.responseCode
-                val resStr = BufferedReader(InputStreamReader(if (codeRes in 200..299) conn.inputStream else conn.errorStream, "UTF-8")).readText()
-                conn.disconnect()
-
-                val profile = voiceProfiles[slot] ?: VoiceProfile(slot)
-                profile.filePath = destFile.absolutePath
-                profile.mimeType = mimeType
-                profile.displayName = displayName
-
-                if (codeRes in 200..299) {
-                    var raw = JSONObject(resStr)
-                        .optJSONArray("candidates")?.optJSONObject(0)
-                        ?.optJSONObject("content")?.optJSONArray("parts")?.optJSONObject(0)
-                        ?.optString("text", "")?.trim() ?: ""
-                    raw = raw.removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-                    val firstBrace = raw.indexOf('{')
-                    val lastBrace = raw.lastIndexOf('}')
-                    if (firstBrace >= 0 && lastBrace > firstBrace) {
-                        raw = raw.substring(firstBrace, lastBrace + 1)
-                    }
-                    try {
-                        val obj = JSONObject(raw)
-                        val allowedVoices = setOf("Puck", "Charon", "Kore", "Fenrir", "Aoede", "Leda", "Orus", "Zephyr")
-                        val gender = obj.optString("gender", "FEMALE").uppercase()
-                        val rawVoice = obj.optString("prebuiltVoice", "")
-                        profile.prebuiltVoice = if (rawVoice in allowedVoices) rawVoice else if (gender == "MALE") "Puck" else "Aoede"
-                        profile.pitchFactor = obj.optDouble("pitchFactor", 1.0).toFloat().coerceIn(0.78f, 1.25f)
-                        profile.speedFactor = obj.optDouble("speedFactor", 1.0).toFloat().coerceIn(0.88f, 1.18f)
-                        profile.toneStyle = obj.optString("toneStyle", "និយាយធម្មជាតិ ដូចមនុស្សពិត")
-                        profile.summary = obj.optString("summary", displayName).takeIf { it.isNotBlank() } ?: displayName
-                    } catch (_: Exception) {
-                        profile.prebuiltVoice = "Aoede"
-                        profile.pitchFactor = 1.0f
-                        profile.speedFactor = 1.0f
-                        profile.toneStyle = "និយាយធម្មជាតិ ដូចមនុស្សពិត"
-                        profile.summary = displayName
-                    }
-                } else {
-                    profile.prebuiltVoice = "Aoede"
-                    profile.summary = displayName
-                }
-
-                voiceProfiles[slot] = profile
-                saveVoiceProfile(profile)
-
-                runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    activeVoiceSlot = slot
-                    prefs.edit().putInt("active_voice_slot", activeVoiceSlot).apply()
-                    stopPreviewSync()
-                    invalidateSegmentAudioCache()
-                    updateVoiceSelectorUi()
-                    tvStatus.text = "✅ បានវិភាគ & រក្សាទុក $slotLabel: ${profile.summary}"
-                }
-            } catch (e: Exception) {
-                safeStatus("⚠️ Error វិភាគសំឡេងគំរូ: ${e.message}")
-            }
-        }.start()
+        btnVoiceAi.setBackgroundColor(Color.parseColor(if (aiActive) "#6D28D9" else "#161326"))
+        btnVoiceHuman.setBackgroundColor(Color.parseColor(if (!aiActive) "#6D28D9" else "#161326"))
+        btnVoiceAi.setTextColor(Color.parseColor(if (aiActive) "#FFFFFF" else "#94A3B8"))
+        btnVoiceHuman.setTextColor(Color.parseColor(if (!aiActive) "#FFFFFF" else "#94A3B8"))
     }
 
     private fun renderSegmentCards() {
@@ -497,8 +289,8 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                 val fileUri = JSONObject(upRes).getJSONObject("file").getString("uri")
 
                 val activeProfile = voiceProfiles[activeVoiceSlot]
-                val voiceStyleHint = if (activeProfile?.hasSample() == true && activeProfile.toneStyle.isNotEmpty()) {
-                    "\nសម្គាល់ទម្រង់សំឡេងដែលបានជ្រើសរើស (${activeProfile.summary}): ${activeProfile.toneStyle}។ សូមប្រើពាក្យសម្ដី និង acting ឱ្យសមស្របនឹងទឹកដមសំឡេងនេះ។"
+                val voiceStyleHint = if (activeProfile != null) {
+                    "\nសម្គាល់ទម្រង់សំឡេងដែលបានជ្រើសរើស (${activeProfile.label}): ${activeProfile.toneStyle}។ សូមប្រើពាក្យសម្ដី និង acting ឱ្យចូលតួ និងស៊ីអារម្មណ៍នឹងទឹកដមសំឡេងនេះ។"
                 } else ""
                 val prompt = "អ្នកគឺជាអ្នកដឹកនាំបញ្ចូលសំឡេងរឿងចិន-ខ្មែរអាជីព។ សូមមើលរូបភាព និងអក្សរចិន (Subtitle) នៅលើអេក្រង់វីដេអូនេះ រួចបំបែកជាឃ្លាៗតាមម៉ោងជាក់ស្តែង ហើយឆ្លើយជា JSON Array តែប៉ុណ្ណោះ៖\n" +
                     "មាន key: \"time\" (ឧ. \"00:01 - 00:04\"), \"src\" (អក្សរចិនលើអេក្រង់), \"character\" (ជ្រើសរើសមួយ: MALE, FEMALE, CHILD, ELDER_MALE, ELDER_FEMALE), " +
@@ -556,31 +348,32 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
         }.start()
     }
     private fun tuneCharacterPcm(pcm: ByteArray, character: String, targetDurationSec: Float, voiceProfile: VoiceProfile? = null): ByteArray {
-        val basePitch = if (voiceProfile != null && voiceProfile.hasSample()) {
-            (voiceProfile.pitchFactor * voiceProfile.speedFactor).coerceIn(0.75f, 1.35f)
-        } else {
-            when (character.uppercase()) {
-                "CHILD" -> 1.28f
-                "ELDER_MALE" -> 0.78f
-                "ELDER_FEMALE" -> 0.84f
-                else -> 1.0f
-            }
+        val basePitch = voiceProfile?.pitchFactor ?: when (character.uppercase()) {
+            "CHILD" -> 1.22f
+            "ELDER_MALE" -> 0.84f
+            "ELDER_FEMALE" -> 0.90f
+            else -> 1.0f
         }
         val origSamples = pcm.size / 2
         if (origSamples <= 0) return pcm
-        val origDurationSec = origSamples / 24000f
-        var speed = basePitch
-        if (targetDurationSec > 0.5f && (origDurationSec / speed) > targetDurationSec) {
-            speed = (origDurationSec / targetDurationSec).coerceAtMost(1.45f)
+
+        var tuned = pcm
+        if (basePitch !in 0.99f..1.01f) {
+            val newSamples = (origSamples / basePitch).toInt().coerceAtLeast(1)
+            val out = ByteArray(newSamples * 2)
+            for (i in 0 until newSamples) {
+                val srcIdx = (i * basePitch).toInt().coerceIn(0, origSamples - 1) * 2
+                out[i * 2] = pcm[srcIdx]
+                out[i * 2 + 1] = pcm[srcIdx + 1]
+            }
+            tuned = out
         }
-        val newSamples = (origSamples / speed).toInt().coerceAtLeast(1)
-        val out = ByteArray(newSamples * 2)
-        for (i in 0 until newSamples) {
-            val srcIdx = (i * speed).toInt().coerceIn(0, origSamples - 1) * 2
-            out[i * 2] = pcm[srcIdx]
-            out[i * 2 + 1] = pcm[srcIdx + 1]
+
+        val presetSpeed = voiceProfile?.speedFactor ?: 1.0f
+        if (presetSpeed !in 0.98f..1.02f) {
+            tuned = timeStretchPcmNoPitch(tuned, 24000, presetSpeed)
         }
-        return out
+        return tuned
     }
 
     private fun parseTimeRangeSec(timeStr: String): Pair<Float, Float> {
@@ -617,27 +410,31 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
     ): ByteArray {
         if (text.isBlank()) return ByteArray(0)
         return try {
-            val voiceName = if (voiceProfile != null && voiceProfile.hasSample() && !voiceProfile.prebuiltVoice.isNullOrEmpty()) {
-                voiceProfile.prebuiltVoice!!
-            } else {
-                when (character.uppercase()) {
-                    "MALE" -> "Puck"
-                    "FEMALE" -> "Aoede"
-                    "CHILD" -> "Leda"
-                    "ELDER_MALE" -> "Charon"
-                    "ELDER_FEMALE" -> "Kore"
-                    else -> "Aoede"
-                }
+            val voiceName = voiceProfile?.prebuiltVoice ?: when (character.uppercase()) {
+                "MALE" -> "Fenrir"
+                "FEMALE" -> "Kore"
+                "CHILD" -> "Leda"
+                "ELDER_MALE" -> "Charon"
+                "ELDER_FEMALE" -> "Aoede"
+                else -> "Kore"
             }
-            val styleDirective = if (voiceProfile != null && voiceProfile.hasSample() && voiceProfile.toneStyle.isNotEmpty()) {
-                "[$acting | ទឹកដមសំឡេងគំរូ: ${voiceProfile.toneStyle}]"
-            } else {
-                "[$acting]"
-            }
-            val prompt = "អ្នកគឺជាតារាបញ្ចូលសំឡេងភាពយន្តខ្មែរ។ សូមសម្ដែងទឹកដមសំឡេងតាមការណែនាំនេះ៖ $styleDirective។ អានឱ្យមានមនោសញ្ចេតនា លើកដាក់សំឡេងដូចមនុស្សពិត ហាមអានរឹងដូចម៉ាស៊ីន៖\n\n$text"
+            val styleDesc = voiceProfile?.toneStyle ?: "និយាយធម្មជាតិ ដូចមនុស្សពិត"
+            val sysInst = JSONObject().put(
+                "parts",
+                JSONArray().put(
+                    JSONObject().put(
+                        "text",
+                        "អ្នកគឺជាតារាបញ្ចូលសំឡេងភាពយន្តខ្មែរអាជីព។ ទម្រង់សំឡេងគោល៖ [$styleDesc]។ សូមសម្ដែងឱ្យចូលតួ និងស៊ីអារម្មណ៍បំផុត (excited, angry, sad, casual) មានការដកដង្ហើមធម្មជាតិ និងការលើកដាក់ទឹកដមសំឡេងដូចមនុស្សពិត ហាមអានរឹងដូចម៉ាស៊ីន។" as Any
+                    )
+                )
+            )
+            val prompt = "ការណែនាំអារម្មណ៍ (Acting): [$acting]\nអត្ថបទខ្មែរត្រូវបញ្ចូលសំឡេង៖\n$text"
             val speechCfg = JSONObject().put("voiceConfig", JSONObject().put("prebuiltVoiceConfig", JSONObject().put("voiceName", voiceName)))
             val genCfg = JSONObject().put("responseModalities", JSONArray().put("AUDIO")).put("speechConfig", speechCfg)
-            val payload = JSONObject().put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", "$prompt" as Any))))).put("generationConfig", genCfg)
+            val payload = JSONObject()
+                .put("systemInstruction", sysInst)
+                .put("contents", JSONArray().put(JSONObject().put("parts", JSONArray().put(JSONObject().put("text", prompt as Any)))))
+                .put("generationConfig", genCfg)
 
             val conn = (URL("https://${apiHost()}/v1beta/models/gemini-2.5-flash-preview-tts:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
                 requestMethod = "POST"
@@ -761,33 +558,21 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
         val profile = voiceProfiles[slot]
         val (_, dur) = parseTimeRangeSec(seg.time)
 
-        // When a reference voice sample is uploaded (or Human voice slot is active),
-        // prioritize Gemini voice-matched TTS generation first.
-        if (profile?.hasSample() == true || slot == 2) {
-            val pcm = fetchGeminiTtsPcm(seg.kh, seg.character, seg.acting, dur, profile)
-            if (pcm.isNotEmpty()) {
-                val wav = addWavHeader(pcm, 24000)
-                val f = File(cacheDir, "seg_${seg.index}_v${slot}.wav")
-                FileOutputStream(f).use { it.write(wav) }
-                seg.audioFile = f
-                return f
-            }
-        }
-
-        val mp3Bytes = fetchGoogleKhmerTtsMp3(seg.kh)
-        if (mp3Bytes.isNotEmpty()) {
-            val f = File(cacheDir, "seg_${seg.index}_v${slot}.mp3")
-            FileOutputStream(f).use { it.write(mp3Bytes) }
-            seg.audioFile = f
-            return f
-        }
-
-        // Secondary fallback: Gemini TTS if Google Translate TTS is unreachable
+        // Primary: Gemini Native Audio expressive TTS tuned to active voice preset
         val pcm = fetchGeminiTtsPcm(seg.kh, seg.character, seg.acting, dur, profile)
         if (pcm.isNotEmpty()) {
             val wav = addWavHeader(pcm, 24000)
             val f = File(cacheDir, "seg_${seg.index}_v${slot}.wav")
             FileOutputStream(f).use { it.write(wav) }
+            seg.audioFile = f
+            return f
+        }
+
+        // Safe fallback: Google Translate Khmer TTS
+        val mp3Bytes = fetchGoogleKhmerTtsMp3(seg.kh)
+        if (mp3Bytes.isNotEmpty()) {
+            val f = File(cacheDir, "seg_${seg.index}_v${slot}.mp3")
+            FileOutputStream(f).use { it.write(mp3Bytes) }
             seg.audioFile = f
             return f
         }
@@ -812,6 +597,11 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                     true
                 }
                 prepare()
+                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.M) {
+                    try {
+                        playbackParams = playbackParams.setSpeed(voiceSpeed).setPitch(1.0f)
+                    } catch (_: Exception) {}
+                }
                 start()
             }
             tvStatus.text = statusOnStart
@@ -948,20 +738,61 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
         }
     }
 
+    /**
+     * Time-stretches 16-bit mono PCM by [speed] (0.5f..2.0f) using Hann-windowed OLA
+     * so speaking speed changes without altering vocal pitch (no chipmunk effect).
+     */
+    private fun timeStretchPcmNoPitch(pcm: ByteArray, sampleRate: Int, speed: Float): ByteArray {
+        val sp = speed.coerceIn(0.5f, 2.0f)
+        if (sp in 0.98f..1.02f) return pcm
+        val inSamples = pcm.size / 2
+        if (inSamples < 1024) return pcm
+
+        val inBuf = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+        val src = ShortArray(inSamples) { i -> inBuf.getShort(i * 2) }
+
+        val winSize = (sampleRate / 25).coerceAtLeast(512).let { if (it % 2 == 0) it else it + 1 }
+        val synHop = winSize / 2
+        val anaHop = (synHop * sp).toDouble()
+
+        val outSamples = (inSamples / sp).toInt().coerceAtLeast(winSize)
+        val acc = DoubleArray(outSamples + winSize)
+        val norm = DoubleArray(outSamples + winSize)
+        val hann = DoubleArray(winSize) { i -> 0.5 * (1.0 - cos(2.0 * PI * i / (winSize - 1))) }
+
+        var outPos = 0
+        var inPosD = 0.0
+        while (outPos < outSamples) {
+            val inPos = inPosD.toInt()
+            if (inPos >= inSamples) break
+            for (i in 0 until winSize) {
+                val sIdx = inPos + i
+                if (sIdx < inSamples && outPos + i < acc.size) {
+                    val w = hann[i]
+                    acc[outPos + i] += src[sIdx] * w
+                    norm[outPos + i] += w
+                }
+            }
+            outPos += synHop
+            inPosD += anaHop
+        }
+
+        val out = ByteArray(outSamples * 2)
+        val outBuf = ByteBuffer.wrap(out).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until outSamples) {
+            val v = if (norm[i] > 1e-6) acc[i] / norm[i] else acc[i]
+            outBuf.putShort(i * 2, v.toInt().coerceIn(-32768, 32767).toShort())
+        }
+        return out
+    }
+
     private fun fitDurationPcm(pcm: ByteArray, sampleRate: Int, targetDurationSec: Float): ByteArray {
         val origSamples = pcm.size / 2
         if (origSamples <= 0 || targetDurationSec <= 0.5f) return pcm
         val origDurationSec = origSamples / sampleRate.toFloat()
         if (origDurationSec <= targetDurationSec * 1.05f) return pcm
         val speed = (origDurationSec / targetDurationSec).coerceIn(1.0f, 1.35f)
-        val newSamples = (origSamples / speed).toInt().coerceAtLeast(1)
-        val out = ByteArray(newSamples * 2)
-        for (i in 0 until newSamples) {
-            val srcIdx = (i * speed).toInt().coerceIn(0, origSamples - 1) * 2
-            out[i * 2] = pcm[srcIdx]
-            out[i * 2 + 1] = pcm[srcIdx + 1]
-        }
-        return out
+        return timeStretchPcmNoPitch(pcm, sampleRate, speed)
     }
 
     private fun scalePcmVolume(pcm: ByteArray, gain: Float): ByteArray {
@@ -998,7 +829,8 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                         return@Thread
                     }
                     val decodedPcm = decodeAudioToMonoPcm(audioFile, 24000)
-                    val segPcm = fitDurationPcm(decodedPcm, 24000, durSec)
+                    val speedPcm = timeStretchPcmNoPitch(decodedPcm, 24000, voiceSpeed)
+                    val segPcm = fitDurationPcm(speedPcm, 24000, durSec)
                     if (segPcm.isNotEmpty()) {
                         generatedCount++
                         val startByte = ((startSec * 24000).toInt() * 2).coerceIn(0, fullVoicePcm.size)
