@@ -10,12 +10,15 @@ permissions:
 jobs:
   build:
     runs-on: ubuntu-latest
-    env:
-      VERSION_CODE: ${{ github.run_number }}
-      VERSION_NAME: 1.0.${{ github.run_number }}
-      TAG_NAME: v1.0.${{ github.run_number }}
     steps:
       - uses: actions/checkout@v4
+      - name: Compute Version
+        run: |
+          PATCH=$((GITHUB_RUN_NUMBER - 23))
+          if [ "$PATCH" -lt 0 ]; then PATCH=0; fi
+          echo "VERSION_CODE=${GITHUB_RUN_NUMBER}" >> "$GITHUB_ENV"
+          echo "VERSION_NAME=2.0.${PATCH}" >> "$GITHUB_ENV"
+          echo "TAG_NAME=v2.0.${PATCH}" >> "$GITHUB_ENV"
       - uses: actions/setup-java@v4
         with:
           java-version: '17'
