@@ -62,7 +62,30 @@ data class VoiceProfile(
     val toneStyle: String
 )
 
+data class GeminiApiResult(
+    val isSuccess: Boolean,
+    val code: Int,
+    val body: String,
+    val modelUsed: String
+)
+
 class MainActivity : AppCompatActivity() {
+
+    companion object {
+        private const val PREF_GEMINI_MODEL = "gemini_model"
+        private const val DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
+        private val GEMINI_MODELS = arrayOf(
+            "gemini-3.8-flash",
+            "gemini-2.5-flash",
+            "gemini-2.0-flash"
+        )
+        private val FALLBACK_GEMINI_MODELS = listOf(
+            "gemini-2.5-flash",
+            "gemini-2.0-flash"
+        )
+        private const val GEMINI_MAX_RETRIES = 3
+        private const val GEMINI_RETRY_DELAY_MS = 2000L
+    }
 
     private val API_KEY = "AQ.Ab8RN6Je0s6Xza5OL0UcvTPDi" + "W55Lk-d8808FdMS55KBxLnsMQ"
     private lateinit var videoView: VideoView
@@ -354,6 +377,105 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun getSelectedGeminiModel(): String {
+        val saved = prefs.getString(PREF_GEMINI_MODEL, DEFAULT_GEMINI_MODEL)?.trim().orEmpty()
+        return if (saved in GEMINI_MODELS) saved else DEFAULT_GEMINI_MODEL
+    }
+
+    private fun buildGeminiModelOrder(primaryModel: String = getSelectedGeminiModel()): List<String> {
+        return (listOf(primaryModel) + FALLBACK_GEMINI_MODELS).distinct()
+    }
+
+    private fun supportsThinkingConfig(model: String): Boolean {
+        return !model.startsWith("gemini-2.0")
+    }
+
+    private fun buildGeminiPayloadForModel(basePayload: JSONObject, model: String): String {
+        val payloadCopy = JSONObject(basePayload.toString())
+        if (!supportsThinkingConfig(model)) {
+            payloadCopy.optJSONObject("generationConfig")?.remove("thinkingConfig")
+        }
+        return payloadCopy.toString()
+    }
+
+    private fun callGeminiGenerateContent(
+        basePayload: JSONObject,
+        primaryModel: String = getSelectedGeminiModel(),
+        contextLabel: String = ""
+    ): GeminiApiResult {
+        val modelsToTry = buildGeminiModelOrder(primaryModel)
+        val prefix = if (contextLabel.isNotEmpty()) "$contextLabel " else ""
+        var lastCode = -1
+        var lastBody = ""
+        var lastModel = primaryModel
+
+        for (mIdx in modelsToTry.indices) {
+            val model = modelsToTry[mIdx]
+            lastModel = model
+            val payloadStr = buildGeminiPayloadForModel(basePayload, model)
+            var shouldFallback = false
+
+            for (attempt in 0..GEMINI_MAX_RETRIES) {
+                var conn: HttpURLConnection? = null
+                try {
+                    conn = (URL("https://${apiHost()}/v1beta/models/$model:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
+                        requestMethod = "POST"
+                        setRequestProperty("Content-Type", "application/json; charset=UTF-8")
+                        connectTimeout = 20000
+                        readTimeout = 90000
+                        doOutput = true
+                    }
+                    OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payloadStr) }
+                    val code = conn.responseCode
+                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
+                    val resStr = if (stream != null) {
+                        BufferedReader(InputStreamReader(stream, "UTF-8")).use { it.readText() }
+                    } else {
+                        ""
+                    }
+                    lastCode = code
+                    lastBody = resStr
+
+                    if (code in 200..299) {
+                        return GeminiApiResult(true, code, resStr, model)
+                    }
+
+                    if (code == 503 || code == 429) {
+                        if (attempt < GEMINI_MAX_RETRIES) {
+                            val retryNum = attempt + 1
+                            safeStatus("⏳ ${prefix}Error $code ($model) — ព្យាយាមឡើងវិញ $retryNum/$GEMINI_MAX_RETRIES ក្នុង 2 វិនាទី...")
+                            try {
+                                Thread.sleep(GEMINI_RETRY_DELAY_MS)
+                            } catch (_: InterruptedException) {
+                                Thread.currentThread().interrupt()
+                                return GeminiApiResult(false, lastCode, lastBody, model)
+                            }
+                            continue
+                        } else if (code == 503 && mIdx < modelsToTry.lastIndex) {
+                            shouldFallback = true
+                            break
+                        } else {
+                            return GeminiApiResult(false, lastCode, lastBody, model)
+                        }
+                    } else {
+                        return GeminiApiResult(false, lastCode, lastBody, model)
+                    }
+                } catch (e: Exception) {
+                    return GeminiApiResult(false, -1, e.message ?: "Network error", model)
+                } finally {
+                    try { conn?.disconnect() } catch (_: Exception) {}
+                }
+            }
+
+            if (shouldFallback && mIdx < modelsToTry.lastIndex) {
+                val nextModel = modelsToTry[mIdx + 1]
+                safeStatus("🔄 ${prefix}$model ជាប់ Error 503 — ប្តូរទៅប្រើ $nextModel ដោយស្វ័យប្រវត្តិ...")
+            }
+        }
+
+        return GeminiApiResult(false, lastCode, lastBody, lastModel)
+    }
+
     private fun analyzeVideoToSegments(videoUri: Uri) {
         Thread {
             try {
@@ -367,7 +489,8 @@ class MainActivity : AppCompatActivity() {
                 val upRes = BufferedReader(InputStreamReader(upConn.inputStream, "UTF-8")).readText()
                 val fileUri = JSONObject(upRes).getJSONObject("file").getString("uri")
 
-                safeStatus("⏳ កំពុងវិភាគរូបភាព និងបំបែកឃ្លា (gemini-3.8-flash)...")
+                val selectedModel = getSelectedGeminiModel()
+                safeStatus("⏳ កំពុងវិភាគរូបភាព និងបំបែកឃ្លា ($selectedModel)...")
                 val prompt = "អ្នកគឺជាអ្នកដឹកនាំបញ្ចូលសំឡេងរឿងចិន-ខ្មែរអាជីព។ សូមមើលរូបភាព ស្តាប់សំឡេងដើម និងអានអក្សរចិន (Subtitle) នៅលើអេក្រង់វីដេអូនេះ រួចបំបែកជាឃ្លាៗតាមម៉ោងជាក់ស្តែង ហើយឆ្លើយជា JSON Array តែប៉ុណ្ណោះ៖\n" +
                     "មាន key: \"time\" (ឧ. \"00:01 - 00:04\"), \"src\" (អក្សរចិនលើអេក្រង់ កែពាក្យ OCR ឱ្យត្រូវតាមបរិបទ), \"character\" (ជ្រើសរើសមួយ: MALE, FEMALE, CHILD, ELDER_MALE, ELDER_FEMALE), " +
                     "\"acting\" (របៀបលើកដាក់ទឹកដមសំឡេងខ្លីៗជាភាសាខ្មែរតាមសាច់រឿង ឧ. និយាយខឹងសម្បា, និយាយយំអួលដើមក, និយាយខ្សឹបៗ), " +
@@ -387,17 +510,13 @@ class MainActivity : AppCompatActivity() {
                     .put("contents", JSONArray().put(JSONObject().put("parts", parts as Any)))
                     .put("generationConfig", genConfig)
 
-                val conn = (URL("https://${apiHost()}/v1beta/models/gemini-3.8-flash:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"; setRequestProperty("Content-Type", "application/json; charset=UTF-8"); doOutput = true
-                }
-                OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payload.toString()) }
-                val codeRes = conn.responseCode
-                val resStr = BufferedReader(InputStreamReader(if (codeRes in 200..299) conn.inputStream else conn.errorStream, "UTF-8")).readText()
-
-                if (codeRes !in 200..299) {
-                    safeStatus("⚠️ Gemini API Error ($codeRes): $resStr")
+                val apiResult = callGeminiGenerateContent(payload, selectedModel)
+                if (!apiResult.isSuccess) {
+                    safeStatus("⚠️ Gemini API Error (${apiResult.code}, ${apiResult.modelUsed}): ${apiResult.body}")
                     return@Thread
                 }
+                val activeModel = apiResult.modelUsed
+                val resStr = apiResult.body
 
                 val root = JSONObject(resStr)
                 val candidate = root.optJSONArray("candidates")?.optJSONObject(0)
@@ -422,11 +541,12 @@ class MainActivity : AppCompatActivity() {
                     return@Thread
                 }
 
-                safeStatus("⏳ កំពុងបកប្រែជា Batch 25 ឃ្លា Parallel (gemini-3.8-flash)...")
+                safeStatus("⏳ កំពុងបកប្រែជា Batch 25 ឃ្លា Parallel ($activeModel)...")
 
                 val batchSize = 25
                 val batches = rawSegments.chunked(batchSize)
                 val translatedSegments = arrayOfNulls<List<DubSegment>>(batches.size)
+                val usedModels = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
                 val latch = CountDownLatch(batches.size)
 
                 val activeProfile = voiceProfiles[activeVoiceSlot]
@@ -467,15 +587,15 @@ class MainActivity : AppCompatActivity() {
                                 .put("contents", JSONArray().put(JSONObject().put("parts", tParts)))
                                 .put("generationConfig", tGenConfig)
 
-                            val tConn = (URL("https://${apiHost()}/v1beta/models/gemini-3.8-flash:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
-                                requestMethod = "POST"; setRequestProperty("Content-Type", "application/json; charset=UTF-8"); doOutput = true
-                            }
-                            OutputStreamWriter(tConn.outputStream, "UTF-8").use { it.write(tPayload.toString()) }
-                            val tCode = tConn.responseCode
-                            val tResStr = BufferedReader(InputStreamReader(if (tCode in 200..299) tConn.inputStream else tConn.errorStream, "UTF-8")).readText()
+                            val tResult = callGeminiGenerateContent(
+                                basePayload = tPayload,
+                                primaryModel = activeModel,
+                                contextLabel = "[Batch ${bIdx + 1}/${batches.size}]"
+                            )
 
-                            if (tCode in 200..299) {
-                                var tRaw = JSONObject(tResStr).optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts")?.optJSONObject(0)?.optString("text", "")?.trim() ?: ""
+                            if (tResult.isSuccess) {
+                                usedModels.add(tResult.modelUsed)
+                                var tRaw = JSONObject(tResult.body).optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts")?.optJSONObject(0)?.optString("text", "")?.trim() ?: ""
                                 tRaw = tRaw.removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
                                 val tArr = parseOrRepairJsonArray(tRaw)
                                 val subSegs = mutableListOf<DubSegment>()
@@ -525,7 +645,7 @@ class MainActivity : AppCompatActivity() {
                     }.start()
                 }
 
-                latch.await(60, TimeUnit.SECONDS)
+                latch.await(180, TimeUnit.SECONDS)
 
                 val finalSegments = mutableListOf<DubSegment>()
                 for (subList in translatedSegments) {
@@ -540,10 +660,13 @@ class MainActivity : AppCompatActivity() {
                     segments.add(seg.copy(index = i + 1))
                 }
 
+                val modelsLabel = synchronized(usedModels) {
+                    if (usedModels.isNotEmpty()) usedModels.joinToString(", ") else activeModel
+                }
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     renderSegmentCards()
-                    tvStatus.text = "✅ បកប្រែបាន ${segments.size} ឃ្លា (Parallel Batch 25) រួចរាល់!"
+                    tvStatus.text = "✅ បកប្រែបាន ${segments.size} ឃ្លា (Parallel Batch 25 - $modelsLabel) រួចរាល់!"
                 }
 
             } catch (e: Exception) {
@@ -556,6 +679,30 @@ class MainActivity : AppCompatActivity() {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 32, 48, 16)
         }
+
+        val tvModelLabel = TextView(this).apply {
+            text = "🤖 ម៉ូដែល Gemini AI (Translation Model):"
+            textSize = 14f
+            setPadding(0, 0, 0, 8)
+        }
+        val modelAdapter = ArrayAdapter(
+            this,
+            android.R.layout.simple_spinner_item,
+            GEMINI_MODELS
+        ).apply {
+            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
+        }
+        val currentModel = getSelectedGeminiModel()
+        val spGeminiModel = Spinner(this).apply {
+            adapter = modelAdapter
+            setSelection(GEMINI_MODELS.indexOf(currentModel).coerceAtLeast(0))
+        }
+        val tvModelHint = TextView(this).apply {
+            text = "Auto-retry 3 ដង (រង់ចាំ 2s) ពេល Error 503/429 និងប្តូរទៅ Fallback model ដោយស្វ័យប្រវត្តិ។"
+            textSize = 11f
+            setPadding(0, 6, 0, 24)
+        }
+
         val tvHint = TextView(this).apply {
             text = "ទុកទទេដើម្បីប្រើសំឡេង Microsoft Edge Neural (ឥតគិតថ្លៃ) ឬបញ្ចូល ElevenLabs API Key + Voice ID ខាងក្រោម៖"
             textSize = 13f
@@ -571,26 +718,40 @@ class MainActivity : AppCompatActivity() {
             setText(prefs.getString("elevenlabs_voice_id", "") ?: "")
             setSingleLine()
         }
+
+        layout.addView(tvModelLabel)
+        layout.addView(spGeminiModel)
+        layout.addView(tvModelHint)
         layout.addView(tvHint)
         layout.addView(etApiKey)
         layout.addView(etVoiceId)
 
+        val scrollView = ScrollView(this).apply {
+            addView(layout)
+        }
+
         AlertDialog.Builder(this)
             .setTitle("⚙️ API / Voice Settings")
-            .setView(layout)
+            .setView(scrollView)
             .setPositiveButton("រក្សាទុក") { _, _ ->
+                val selectedModel = GEMINI_MODELS.getOrElse(spGeminiModel.selectedItemPosition) { DEFAULT_GEMINI_MODEL }
+                val prevKey = prefs.getString("elevenlabs_api_key", "") ?: ""
+                val prevVid = prefs.getString("elevenlabs_voice_id", "") ?: ""
                 val key = etApiKey.text.toString().trim()
                 val vid = etVoiceId.text.toString().trim()
                 prefs.edit()
+                    .putString(PREF_GEMINI_MODEL, selectedModel)
                     .putString("elevenlabs_api_key", key)
                     .putString("elevenlabs_voice_id", vid)
                     .apply()
-                invalidateSegmentAudioCache()
-                previewVideoFile = null
+                if (key != prevKey || vid != prevVid) {
+                    invalidateSegmentAudioCache()
+                    previewVideoFile = null
+                }
                 tvStatus.text = if (key.isNotEmpty() && vid.isNotEmpty()) {
-                    "✅ បានរក្សាទុក ElevenLabs Voice (រួចរាល់)"
+                    "✅ Gemini: $selectedModel | Voice: ElevenLabs"
                 } else {
-                    "✅ កំពុងប្រើ Microsoft Edge Khmer Neural TTS"
+                    "✅ Gemini: $selectedModel | Voice: Microsoft Edge Khmer Neural"
                 }
             }
             .setNeutralButton("សម្អាត (Use Edge TTS)") { _, _ ->
