@@ -354,9 +354,10 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-private fun analyzeVideoToSegments(videoUri: Uri) {
+    private fun analyzeVideoToSegments(videoUri: Uri) {
         Thread {
             try {
+                safeStatus("⏳ កំពុងアップロードវីដេអូទៅ Gemini...")
                 val videoBytes = contentResolver.openInputStream(videoUri)?.use { it.readBytes() } ?: return@Thread
                 val mimeType = contentResolver.getType(videoUri) ?: "video/mp4"
                 val upConn = (URL("https://${apiHost()}/upload/v1beta/files?uploadType=media&key=$API_KEY").openConnection() as HttpURLConnection).apply {
@@ -366,15 +367,13 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                 val upRes = BufferedReader(InputStreamReader(upConn.inputStream, "UTF-8")).readText()
                 val fileUri = JSONObject(upRes).getJSONObject("file").getString("uri")
 
-                val activeProfile = voiceProfiles[activeVoiceSlot]
-                val voiceStyleHint = if (activeProfile != null) {
-                    "\nសម្គាល់ទម្រង់សំឡេងដែលបានជ្រើសរើស (${activeProfile.label}): ${activeProfile.toneStyle}។ សូមប្រើពាក្យសម្ដី និង acting ឱ្យចូលតួ និងស៊ីអារម្មណ៍នឹងទឹកដមសំឡេងនេះ។"
-                } else ""
+                safeStatus("⏳ កំពុងវិភាគរូបភាព និងបំបែកឃ្លា (gemini-3.8-flash)...")
                 val prompt = "អ្នកគឺជាអ្នកដឹកនាំបញ្ចូលសំឡេងរឿងចិន-ខ្មែរអាជីព។ សូមមើលរូបភាព ស្តាប់សំឡេងដើម និងអានអក្សរចិន (Subtitle) នៅលើអេក្រង់វីដេអូនេះ រួចបំបែកជាឃ្លាៗតាមម៉ោងជាក់ស្តែង ហើយឆ្លើយជា JSON Array តែប៉ុណ្ណោះ៖\n" +
-                    "មាន key: \"time\" (ឧ. \"00:01 - 00:04\"), \"src\" (អក្សរចិនលើអេក្រង់), \"character\" (ជ្រើសរើសមួយ: MALE, FEMALE, CHILD, ELDER_MALE, ELDER_FEMALE), " +
+                    "មាន key: \"time\" (ឧ. \"00:01 - 00:04\"), \"src\" (អក្សរចិនលើអេក្រង់ កែពាក្យ OCR ឱ្យត្រូវតាមបរិបទ), \"character\" (ជ្រើសរើសមួយ: MALE, FEMALE, CHILD, ELDER_MALE, ELDER_FEMALE), " +
                     "\"acting\" (របៀបលើកដាក់ទឹកដមសំឡេងខ្លីៗជាភាសាខ្មែរតាមសាច់រឿង ឧ. និយាយខឹងសម្បា, និយាយយំអួលដើមក, និយាយខ្សឹបៗ), " +
-                    "\"vocal_delivery\" (វិភាគសំឡេងដើមក្នុងវីដេអូឱ្យលម្អិតជាភាសាអង់គ្លេសសម្រាប់ Voice Actor: pitch contour, speaking speed, emotional intensity, pauses, and tone e.g. whispering softly with shaky breath, excited high-pitched rush, angry sharp drop, crying tremble, gentle warm cadence), " +
-                    "និង \"kh\" (បកប្រែជាភាសាខ្មែរនិយាយធម្មជាតិ ខ្លីៗទាន់រូបភាព មានដកឃ្លា និងសញ្ញា ! ? ...)។" + voiceStyleHint
+                    "និង \"vocal_delivery\" (វិភាគសំឡេងដើមក្នុងវីដេអូឱ្យលម្អិតជាភាសាអង់គ្លេសសម្រាប់ Voice Actor: pitch contour, speed, tone e.g. whispering softly, excited rush, angry drop, crying tremble)។ " +
+                    "ចំណាំ៖ មិនបាច់សរសេរ field \"kh\" ក្នុងដំណាក់កាលនេះទេ (ទុកទទេ ឬមិនបាច់ដាក់)។"
+
                 val fd = JSONObject(); fd.put("mime_type", mimeType as Any); fd.put("file_uri", fileUri as Any)
                 val p1 = JSONObject(); p1.put("file_data", fd as Any)
                 val p2 = JSONObject(); p2.put("text", prompt as Any)
@@ -382,52 +381,171 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                 val genConfig = JSONObject()
                     .put("maxOutputTokens", 8192)
                     .put("responseMimeType", "application/json")
+                    .put("thinkingConfig", JSONObject().put("thinkingBudget", 512))
+
                 val payload = JSONObject()
                     .put("contents", JSONArray().put(JSONObject().put("parts", parts as Any)))
                     .put("generationConfig", genConfig)
-                val conn = (URL("https://${apiHost()}/v1beta/models/gemini-3.5-flash-lite:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
+
+                val conn = (URL("https://${apiHost()}/v1beta/models/gemini-3.8-flash:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
                     requestMethod = "POST"; setRequestProperty("Content-Type", "application/json; charset=UTF-8"); doOutput = true
                 }
                 OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payload.toString()) }
                 val codeRes = conn.responseCode
                 val resStr = BufferedReader(InputStreamReader(if (codeRes in 200..299) conn.inputStream else conn.errorStream, "UTF-8")).readText()
 
-                runOnUiThread {
-                    if (isFinishing || isDestroyed) return@runOnUiThread
-                    try {
-                        if (codeRes in 200..299) {
-                            val root = JSONObject(resStr)
-                            val candidate = root.optJSONArray("candidates")?.optJSONObject(0)
-                            val contentObj = candidate?.optJSONObject("content")
-                            val firstPart = contentObj?.optJSONArray("parts")?.optJSONObject(0)
-                            var raw = firstPart?.optString("text", "")?.trim() ?: ""
-                            if (raw.isEmpty()) {
-                                val reason = candidate?.optString("finishReason", "EMPTY") ?: "NO_CANDIDATE"
-                                tvStatus.text = "API មិនមានអត្ថបទឆ្លើយតប ($reason)"
-                                return@runOnUiThread
+                if (codeRes !in 200..299) {
+                    safeStatus("⚠️ Gemini API Error ($codeRes): $resStr")
+                    return@Thread
+                }
+
+                val root = JSONObject(resStr)
+                val candidate = root.optJSONArray("candidates")?.optJSONObject(0)
+                val contentObj = candidate?.optJSONObject("content")
+                val firstPart = contentObj?.optJSONArray("parts")?.optJSONObject(0)
+                var raw = firstPart?.optString("text", "")?.trim() ?: ""
+                if (raw.isEmpty()) {
+                    val reason = candidate?.optString("finishReason", "EMPTY") ?: "NO_CANDIDATE"
+                    safeStatus("⚠️ API មិនមានអត្ថបទឆ្លើយតប ($reason)")
+                    return@Thread
+                }
+                raw = raw.removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+                val arr = parseOrRepairJsonArray(raw)
+                val rawSegments = mutableListOf<JSONObject>()
+                for (i in 0 until arr.length()) {
+                    val o = arr.optJSONObject(i) ?: continue
+                    rawSegments.add(o)
+                }
+
+                if (rawSegments.isEmpty()) {
+                    safeStatus("⚠️ រកមិនឃើញឃ្លាវីដេអូទេ")
+                    return@Thread
+                }
+
+                safeStatus("⏳ កំពុងបកប្រែជា Batch 25 ឃ្លា Parallel (gemini-3.8-flash)...")
+
+                val batchSize = 25
+                val batches = rawSegments.chunked(batchSize)
+                val translatedSegments = arrayOfNulls<List<DubSegment>>(batches.size)
+                val latch = CountDownLatch(batches.size)
+
+                val activeProfile = voiceProfiles[activeVoiceSlot]
+                val voiceStyleHint = if (activeProfile != null) {
+                    "ទម្រង់សំឡេងដែលបានជ្រើសរើស (${activeProfile.label}): ${activeProfile.toneStyle}។"
+                } else ""
+
+                for (bIdx in batches.indices) {
+                    val batchList = batches[bIdx]
+                    Thread {
+                        try {
+                            val batchArray = JSONArray()
+                            for (item in batchList) {
+                                batchArray.put(JSONObject().apply {
+                                    put("time", item.optString("time", ""))
+                                    put("src", item.optString("src", ""))
+                                    put("character", item.optString("character", "FEMALE"))
+                                    put("acting", item.optString("acting", "និយាយធម្មជាតិ"))
+                                    put("vocal_delivery", item.optString("vocal_delivery", ""))
+                                })
                             }
-                            raw = raw.removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-                            val arr = parseOrRepairJsonArray(raw)
-                            segments.clear()
-                            for (i in 0 until arr.length()) {
-                                val o = arr.optJSONObject(i) ?: continue
-                                segments.add(DubSegment(
-                                    index = i + 1,
+
+                            val transPrompt = "អ្នកគឺជាអ្នកបកប្រែ និងកែសម្រួលការបញ្ចូលសំឡេងរឿងចិន-ខ្មែរអាជីព។ ខាងក្រោមនេះជាបញ្ជីឃ្លា (JSON Array)៖\n" +
+                                batchArray.toString() + "\n\n" +
+                                "សូមបកប្រែ និងកែសម្រួល field \"kh\" សម្រាប់រាល់ឃ្លាទាំងអស់ដោយបំពេញលក្ខខណ្ឌដូចខាងក្រោម៖\n" +
+                                "1. ជាភាសាខ្មែរនិយាយធម្មជាតិ ស៊ីជម្រៅ ពិរោះ យល់ន័យសាច់រឿងភាពយន្តយ៉ាងច្បាស់។\n" +
+                                "2. កែពាក្យ OCR ដើម (src) ដែលខុស ឬអានមិនយល់ ឱ្យត្រូវទៅតាមអត្ថន័យពិតនៃសាច់រឿង។\n" +
+                                "3. ហាមដាច់ខាតមិនឱ្យមានអក្សរចិន ឬអង់គ្លេសលាយឡំក្នុងអត្ថបទបកប្រែខ្មែរ (`kh`) ឡើយ។\n" +
+                                "4. រក្សាទុក format JSON Array ដើមដដែល ដោយបន្ថែម ឬកំណត់តម្លៃ field \"kh\" និងអាចកែសម្រួល \"src\" ឱ្យត្រូវប្រសិនបើ OCR ខុស។ ឆ្លើយជា JSON Array សុទ្ធសាធ។ " + voiceStyleHint
+
+                            val tParts = JSONArray().put(JSONObject().put("text", transPrompt))
+                            val tGenConfig = JSONObject()
+                                .put("maxOutputTokens", 8192)
+                                .put("responseMimeType", "application/json")
+                                .put("thinkingConfig", JSONObject().put("thinkingBudget", 512))
+
+                            val tPayload = JSONObject()
+                                .put("contents", JSONArray().put(JSONObject().put("parts", tParts)))
+                                .put("generationConfig", tGenConfig)
+
+                            val tConn = (URL("https://${apiHost()}/v1beta/models/gemini-3.8-flash:generateContent?key=$API_KEY").openConnection() as HttpURLConnection).apply {
+                                requestMethod = "POST"; setRequestProperty("Content-Type", "application/json; charset=UTF-8"); doOutput = true
+                            }
+                            OutputStreamWriter(tConn.outputStream, "UTF-8").use { it.write(tPayload.toString()) }
+                            val tCode = tConn.responseCode
+                            val tResStr = BufferedReader(InputStreamReader(if (tCode in 200..299) tConn.inputStream else tConn.errorStream, "UTF-8")).readText()
+
+                            if (tCode in 200..299) {
+                                var tRaw = JSONObject(tResStr).optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts")?.optJSONObject(0)?.optString("text", "")?.trim() ?: ""
+                                tRaw = tRaw.removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
+                                val tArr = parseOrRepairJsonArray(tRaw)
+                                val subSegs = mutableListOf<DubSegment>()
+                                for (i in 0 until tArr.length()) {
+                                    val o = tArr.optJSONObject(i) ?: continue
+                                    subSegs.add(DubSegment(
+                                        index = 0,
+                                        time = o.optString("time", "00:00 - 00:03"),
+                                        src = o.optString("src", ""),
+                                        kh = o.optString("kh", ""),
+                                        character = o.optString("character", "FEMALE"),
+                                        acting = o.optString("acting", "និយាយធម្មជាតិ"),
+                                        vocalDelivery = o.optString("vocal_delivery", "")
+                                    ))
+                                }
+                                translatedSegments[bIdx] = subSegs
+                            } else {
+                                val fallbackSegs = batchList.map { o ->
+                                    DubSegment(
+                                        index = 0,
+                                        time = o.optString("time", "00:00 - 00:03"),
+                                        src = o.optString("src", ""),
+                                        kh = o.optString("kh", "(បកប្រែមិនបាន සාර්ථក)"),
+                                        character = o.optString("character", "FEMALE"),
+                                        acting = o.optString("acting", "និយាយធម្មជាតិ"),
+                                        vocalDelivery = o.optString("vocal_delivery", "")
+                                    )
+                                }
+                                translatedSegments[bIdx] = fallbackSegs
+                            }
+                        } catch (e: Exception) {
+                            val fallbackSegs = batchList.map { o ->
+                                DubSegment(
+                                    index = 0,
                                     time = o.optString("time", "00:00 - 00:03"),
                                     src = o.optString("src", ""),
                                     kh = o.optString("kh", ""),
                                     character = o.optString("character", "FEMALE"),
                                     acting = o.optString("acting", "និយាយធម្មជាតិ"),
                                     vocalDelivery = o.optString("vocal_delivery", "")
-                                ))
+                                )
                             }
-                            renderSegmentCards()
-                            tvStatus.text = "✅ បកប្រែបាន ${segments.size} ឃ្លា! ចុច Play ឬ 🎬 MP4"
-                        } else tvStatus.text = "Error API ($codeRes): $resStr"
-                    } catch (e: Exception) {
-                        tvStatus.text = "Error parse JSON: ${e.message}"
+                            translatedSegments[bIdx] = fallbackSegs
+                        } finally {
+                            latch.countDown()
+                        }
+                    }.start()
+                }
+
+                latch.await(60, TimeUnit.SECONDS)
+
+                val finalSegments = mutableListOf<DubSegment>()
+                for (subList in translatedSegments) {
+                    if (subList != null) {
+                        finalSegments.addAll(subList)
                     }
                 }
+
+                segments.clear()
+                for (i in finalSegments.indices) {
+                    val seg = finalSegments[i]
+                    segments.add(seg.copy(index = i + 1))
+                }
+
+                runOnUiThread {
+                    if (isFinishing || isDestroyed) return@runOnUiThread
+                    renderSegmentCards()
+                    tvStatus.text = "✅ បកប្រែបាន ${segments.size} ឃ្លា (Parallel Batch 25) រួចរាល់!"
+                }
+
             } catch (e: Exception) {
                 runOnUiThread { tvStatus.text = "Error: ${e.message}" }
             }
@@ -568,6 +686,7 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
 
             val audioOut = ByteArrayOutputStream()
             val latch = CountDownLatch(1)
+            var errorReason = ""
 
             val request = Request.Builder()
                 .url(wsUrl)
@@ -616,18 +735,35 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
+                    errorReason = t.message ?: "WebSocket failure"
                     latch.countDown()
                 }
 
                 override fun onClosed(webSocket: WebSocket, code: Int, reason: String) {
+                    if (code != 1000) {
+                        errorReason = "Closed with code $code: $reason"
+                    }
                     latch.countDown()
                 }
             })
 
-            latch.await(25, TimeUnit.SECONDS)
+            val completed = latch.await(25, TimeUnit.SECONDS)
             try { ws.cancel() } catch (_: Exception) {}
-            audioOut.toByteArray()
-        } catch (_: Exception) {
+            val bytes = audioOut.toByteArray()
+            if (!completed) {
+                safeStatus("⚠️ Edge TTS Timeout (25s)")
+                ByteArray(0)
+            } else if (errorReason.isNotEmpty()) {
+                safeStatus("⚠️ Edge TTS Error: $errorReason")
+                ByteArray(0)
+            } else if (bytes.size <= 128) {
+                safeStatus("⚠️ Edge TTS Error: Audio empty or too small (${bytes.size} bytes)")
+                ByteArray(0)
+            } else {
+                bytes
+            }
+        } catch (e: Exception) {
+            safeStatus("⚠️ Edge TTS Exception: ${e.message}")
             ByteArray(0)
         }
     }
@@ -661,10 +797,23 @@ private fun analyzeVideoToSegments(videoUri: Uri) {
                 .put("voice_settings", JSONObject().put("stability", 0.5).put("similarity_boost", 0.75))
             OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payload.toString()) }
             val code = conn.responseCode
-            val bytes = if (code in 200..299) conn.inputStream.use { it.readBytes() } else ByteArray(0)
-            conn.disconnect()
-            if (bytes.size > 128) bytes else ByteArray(0)
-        } catch (_: Exception) {
+            if (code in 200..299) {
+                val bytes = conn.inputStream.use { it.readBytes() }
+                conn.disconnect()
+                if (bytes.size > 128) bytes else {
+                    safeStatus("⚠️ ElevenLabs Error: Audio response too small (${bytes.size} bytes)")
+                    ByteArray(0)
+                }
+            } else {
+                val errBody = try {
+                    BufferedReader(InputStreamReader(conn.errorStream, "UTF-8")).readText()
+                } catch (_: Exception) { "Unknown error" }
+                conn.disconnect()
+                safeStatus("⚠️ ElevenLabs API Error ($code): $errBody")
+                ByteArray(0)
+            }
+        } catch (e: Exception) {
+            safeStatus("⚠️ ElevenLabs Exception: ${e.message}")
             ByteArray(0)
         }
     }
