@@ -3,6 +3,7 @@ package com.khmer.dub
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.content.res.ColorStateList
 import android.graphics.Bitmap
 import android.graphics.Color
 import android.media.*
@@ -13,6 +14,7 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.TextUtils
 import android.util.Base64
 import android.view.LayoutInflater
 import android.widget.*
@@ -45,8 +47,108 @@ import java.util.UUID
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.PI
+import kotlin.math.abs
 import kotlin.math.cos
 import kotlin.math.min
+import kotlin.math.sqrt
+
+enum class CharacterType(
+    val code: String,
+    val badge: String,
+    val menuLabel: String,
+    val voiceName: String,
+    val basePitchPct: Int,
+    val baseRatePct: Int,
+    val baseVolumePct: Int,
+    val chipColorHex: String
+) {
+    MALE(
+        code = "MALE",
+        badge = "👨 ប្រុស",
+        menuLabel = "👨 ប្រុស (Piseth — ធម្មតា)",
+        voiceName = "km-KH-PisethNeural",
+        basePitchPct = 0,
+        baseRatePct = 0,
+        baseVolumePct = 0,
+        chipColorHex = "#1E3A5F"
+    ),
+    BOSS_MALE(
+        code = "BOSS_MALE",
+        badge = "😎 បងធំ",
+        menuLabel = "😎 បងធំ/គំហក (Piseth — ធ្ងន់មាំ & ឮខ្លាំង)",
+        voiceName = "km-KH-PisethNeural",
+        basePitchPct = -10,
+        baseRatePct = 8,
+        baseVolumePct = 30,
+        chipColorHex = "#7C2D12"
+    ),
+    FEMALE(
+        code = "FEMALE",
+        badge = "👩 ស្រី",
+        menuLabel = "👩 ស្រី (Sreymom — ធម្មតា)",
+        voiceName = "km-KH-SreymomNeural",
+        basePitchPct = 0,
+        baseRatePct = 0,
+        baseVolumePct = 0,
+        chipColorHex = "#581C87"
+    ),
+    SCREAM_FEMALE(
+        code = "SCREAM_FEMALE",
+        badge = "😱 ស្រីស្រែក",
+        menuLabel = "😱 ស្រីស្រែក/ខឹង (Sreymom — ខ្ពស់ & ឮខ្លាំង)",
+        voiceName = "km-KH-SreymomNeural",
+        basePitchPct = 12,
+        baseRatePct = 10,
+        baseVolumePct = 25,
+        chipColorHex = "#831843"
+    ),
+    CHILD(
+        code = "CHILD",
+        badge = "🧒 ក្មេង",
+        menuLabel = "🧒 ក្មេង (Sreymom — ស្រួយ/ខ្ពស់)",
+        voiceName = "km-KH-SreymomNeural",
+        basePitchPct = 18,
+        baseRatePct = 6,
+        baseVolumePct = 0,
+        chipColorHex = "#065F46"
+    ),
+    ELDER(
+        code = "ELDER",
+        badge = "👴 ចាស់",
+        menuLabel = "👴 ចាស់ (Piseth — ធ្ងន់/យឺត)",
+        voiceName = "km-KH-PisethNeural",
+        basePitchPct = -14,
+        baseRatePct = -10,
+        baseVolumePct = 0,
+        chipColorHex = "#44403C"
+    );
+
+    companion object {
+        fun fromCode(code: String): CharacterType =
+            values().firstOrNull { it.code.equals(code, ignoreCase = true) } ?: FEMALE
+    }
+}
+
+data class SegmentAcousticStats(
+    val medianPitchHz: Float = 0f,
+    val rmsEnergy: Float = 0f,
+    val voicedFrames: Int = 0
+)
+
+data class EdgeProsody(
+    val rate: String = "+0%",
+    val pitch: String = "+0%",
+    val volume: String = "+0%"
+)
+
+data class SmartVoiceResult(
+    val character: CharacterType,
+    val acting: String,
+    val volumeLevel: String,
+    val prosody: EdgeProsody,
+    val pitchHz: Float,
+    val rmsEnergy: Float
+)
 
 data class DubSegment(
     val index: Int,
@@ -56,6 +158,13 @@ data class DubSegment(
     var character: String = "FEMALE",
     var acting: String = "និយាយធម្មជាតិ",
     var vocalDelivery: String = "",
+    var pitchHz: Float = 0f,
+    var rmsEnergy: Float = 0f,
+    var volumeLevel: String = "NORMAL",
+    var prosodyVolume: String = "+0%",
+    var prosodyPitch: String = "+0%",
+    var prosodyRate: String = "+0%",
+    var manualOverride: Boolean = false,
     var audioFile: File? = null
 )
 
@@ -81,6 +190,7 @@ class MainActivity : AppCompatActivity() {
     private lateinit var llSegments: LinearLayout
     private lateinit var btnTabOriginal: Button
     private lateinit var btnTabPreview: Button
+    private var btnVoiceAuto: Button? = null
     private lateinit var btnVoiceAi: Button
     private lateinit var btnVoiceHuman: Button
     private lateinit var tvVoiceSpeed: TextView
@@ -97,7 +207,8 @@ class MainActivity : AppCompatActivity() {
     private var lastTriggeredSegmentIdx = -1
     private var lastVideoPosMs = -1
 
-    private var activeVoiceSlot = 1
+    // 0 = Auto Smart Emotion (Default), 1 = Piseth (Male), 2 = Sreymom (Female)
+    private var activeVoiceSlot = 0
     private var voiceSpeed = 1.0f
     private val prefs by lazy { getSharedPreferences("khmer_dub_prefs", MODE_PRIVATE) }
     private val httpClient by lazy {
@@ -108,11 +219,19 @@ class MainActivity : AppCompatActivity() {
             .build()
     }
 
-    // Microsoft Edge Neural Khmer voices
+    // Microsoft Edge Neural Khmer voices & Smart Adaptive Emotion mode
     private val voiceProfiles = mapOf(
+        0 to VoiceProfile(
+            slot = 0,
+            label = "🧠 Auto Smart Emotion",
+            prebuiltVoice = "AUTO",
+            pitchFactor = 1.00f,
+            speedFactor = 1.00f,
+            toneStyle = "ស្វ័យប្រវត្តិតាមតួអង្គ & អារម្មណ៍ (វិភាគ Pitch + RMS Energy)"
+        ),
         1 to VoiceProfile(
             slot = 1,
-            label = "🤖 សំឡេង AI",
+            label = "👨 ប្រុស AI",
             prebuiltVoice = "km-KH-PisethNeural",
             pitchFactor = 1.00f,
             speedFactor = 1.02f,
@@ -120,7 +239,7 @@ class MainActivity : AppCompatActivity() {
         ),
         2 to VoiceProfile(
             slot = 2,
-            label = "🎙️ សំឡេងមនុស្សពិត",
+            label = "👩 ស្រី",
             prebuiltVoice = "km-KH-SreymomNeural",
             pitchFactor = 1.00f,
             speedFactor = 1.00f,
@@ -142,12 +261,16 @@ class MainActivity : AppCompatActivity() {
         tvVoiceSpeed = findViewById(R.id.tvVoiceSpeed)
         seekVoiceSpeed = findViewById(R.id.seekVoiceSpeed)
 
-        activeVoiceSlot = prefs.getInt("active_voice_slot", 1).coerceIn(1, 2)
+        // Add "Auto Smart" button dynamically to the voice selector row as the default mode
+        setupVoiceModeRow()
+
+        activeVoiceSlot = prefs.getInt("voice_mode_slot", 0).coerceIn(0, 2)
         voiceSpeed = prefs.getFloat("voice_speed", 1.0f).coerceIn(0.5f, 2.0f)
         seekVoiceSpeed.progress = ((voiceSpeed - 0.5f) / 0.05f).toInt().coerceIn(0, 30)
         tvVoiceSpeed.text = "ល្បឿនសំឡេង: ${formatSpeed(voiceSpeed)}"
         updateVoiceSelectorUi()
 
+        btnVoiceAuto?.setOnClickListener { selectVoiceProfile(0) }
         btnVoiceAi.setOnClickListener { selectVoiceProfile(1) }
         btnVoiceHuman.setOnClickListener { selectVoiceProfile(2) }
 
@@ -208,7 +331,7 @@ class MainActivity : AppCompatActivity() {
 
         findViewById<Button>(R.id.btnTranslate).setOnClickListener {
             val uri = originalVideoUri ?: return@setOnClickListener Toast.makeText(this, "សូមរើសវីដេអូសិន!", Toast.LENGTH_SHORT).show()
-            tvStatus.text = "⏳ កំពុងស្កេនអក្សរចិន (ML Kit) & បកប្រែខ្មែរ (ឥតគិតថ្លៃ)..."
+            tvStatus.text = "⏳ កំពុងស្កេនអក្សរចិន, វិភាគសំឡេងដើម (Pitch/Volume) & បកប្រែខ្មែរ..."
             analyzeVideoToSegments(uri)
         }
 
@@ -253,6 +376,55 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
+    private fun dpToPx(dp: Int): Int = (dp * resources.displayMetrics.density).toInt()
+
+    private fun setupVoiceModeRow() {
+        val parent = btnVoiceAi.parent as? LinearLayout ?: return
+        val margin4 = dpToPx(4)
+
+        val autoBtn = Button(this).apply {
+            text = "🧠 Auto Smart"
+            textSize = 11f
+            isAllCaps = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dpToPx(6), 0, dpToPx(6), 0)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.25f).apply {
+                marginEnd = margin4
+            }
+        }
+        parent.addView(autoBtn, 0)
+        btnVoiceAuto = autoBtn
+
+        btnVoiceAi.apply {
+            text = "👨 ប្រុស AI"
+            textSize = 11f
+            isAllCaps = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dpToPx(4), 0, dpToPx(4), 0)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.0f).apply {
+                marginEnd = margin4
+            }
+        }
+        btnVoiceHuman.apply {
+            text = "👩 ស្រី"
+            textSize = 11f
+            isAllCaps = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dpToPx(4), 0, dpToPx(4), 0)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.9f)
+        }
+    }
+
     private fun formatSpeed(speed: Float): String {
         val rounded = (Math.round(speed * 100f) / 100f)
         return if ((Math.round(rounded * 100) % 10) == 0) {
@@ -270,12 +442,15 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun selectVoiceProfile(slot: Int) {
-        val clamped = slot.coerceIn(1, 2)
+        val clamped = slot.coerceIn(0, 2)
         if (activeVoiceSlot != clamped) {
             activeVoiceSlot = clamped
-            prefs.edit().putInt("active_voice_slot", activeVoiceSlot).apply()
+            prefs.edit().putInt("voice_mode_slot", activeVoiceSlot).apply()
             stopPreviewSync()
             invalidateSegmentAudioCache()
+            if (segments.isNotEmpty()) {
+                renderSegmentCards()
+            }
         }
         updateVoiceSelectorUi()
         val p = voiceProfiles[activeVoiceSlot]
@@ -283,16 +458,76 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun updateVoiceSelectorUi() {
+        val autoActive = activeVoiceSlot == 0
         val aiActive = activeVoiceSlot == 1
-        btnVoiceAi.setBackgroundColor(Color.parseColor(if (aiActive) "#6D28D9" else "#161326"))
-        btnVoiceHuman.setBackgroundColor(Color.parseColor(if (!aiActive) "#6D28D9" else "#161326"))
-        btnVoiceAi.setTextColor(Color.parseColor(if (aiActive) "#FFFFFF" else "#94A3B8"))
-        btnVoiceHuman.setTextColor(Color.parseColor(if (!aiActive) "#FFFFFF" else "#94A3B8"))
+        val humanActive = activeVoiceSlot == 2
+
+        val activeBg = ColorStateList.valueOf(Color.parseColor("#6D28D9"))
+        val inactiveBg = ColorStateList.valueOf(Color.parseColor("#161326"))
+        val activeTxt = Color.parseColor("#FFFFFF")
+        val inactiveTxt = Color.parseColor("#94A3B8")
+
+        btnVoiceAuto?.apply {
+            backgroundTintList = if (autoActive) activeBg else inactiveBg
+            setTextColor(if (autoActive) activeTxt else inactiveTxt)
+        }
+        btnVoiceAi.apply {
+            backgroundTintList = if (aiActive) activeBg else inactiveBg
+            setTextColor(if (aiActive) activeTxt else inactiveTxt)
+        }
+        btnVoiceHuman.apply {
+            backgroundTintList = if (humanActive) activeBg else inactiveBg
+            setTextColor(if (humanActive) activeTxt else inactiveTxt)
+        }
+    }
+
+    private fun showCharacterPickerDialog(seg: DubSegment) {
+        val options = arrayOf(
+            CharacterType.MALE,
+            CharacterType.BOSS_MALE,
+            CharacterType.FEMALE,
+            CharacterType.SCREAM_FEMALE,
+            CharacterType.CHILD,
+            CharacterType.ELDER
+        )
+        val labels = options.map { it.menuLabel }.toTypedArray()
+        val currentIdx = options.indexOfFirst { it.code.equals(seg.character, ignoreCase = true) }.coerceAtLeast(0)
+
+        AlertDialog.Builder(this)
+            .setTitle("ជ្រើសតួអង្គ & អារម្មណ៍ (ឃ្លាទី ${seg.index})")
+            .setSingleChoiceItems(labels, currentIdx) { dialog, which ->
+                val chosen = options[which]
+                seg.character = chosen.code
+                seg.manualOverride = true
+                seg.prosodyPitch = formatSignedPct(chosen.basePitchPct)
+                seg.prosodyRate = formatSignedPct(chosen.baseRatePct)
+                seg.prosodyVolume = formatSignedPct(chosen.baseVolumePct)
+                seg.volumeLevel = when {
+                    chosen.baseVolumePct >= 20 -> "LOUD"
+                    chosen.baseVolumePct <= -10 -> "SOFT"
+                    else -> "NORMAL"
+                }
+                seg.acting = when (chosen) {
+                    CharacterType.BOSS_MALE -> "😎 បងធំ/គំហក"
+                    CharacterType.SCREAM_FEMALE -> "😱 ស្រីស្រែក/ខឹង"
+                    CharacterType.CHILD -> "🧒 ក្មេងធម្មជាតិ"
+                    CharacterType.ELDER -> "👴 ចាស់ធម្មជាតិ"
+                    else -> "និយាយធម្មជាតិ"
+                }
+                seg.audioFile = null
+                previewVideoFile = null
+                renderSegmentCards()
+                safeStatus("🎭 ឃ្លាទី ${seg.index}: ${chosen.badge} (rate=${seg.prosodyRate}, pitch=${seg.prosodyPitch}, vol=${seg.prosodyVolume})")
+                dialog.dismiss()
+            }
+            .setNegativeButton("បោះបង់", null)
+            .show()
     }
 
     private fun renderSegmentCards() {
         llSegments.removeAllViews()
         val inflater = LayoutInflater.from(this)
+        val margin6 = dpToPx(6)
         for (seg in segments) {
             val card = inflater.inflate(R.layout.item_segment, llSegments, false)
             card.findViewById<TextView>(R.id.tvIndex).text = seg.index.toString()
@@ -300,10 +535,89 @@ class MainActivity : AppCompatActivity() {
             card.findViewById<TextView>(R.id.tvSrc).text = "SRC  ${seg.src}"
             card.findViewById<TextView>(R.id.tvKh).text = "KH   ${seg.kh}"
 
-            card.findViewById<Button>(R.id.btnSegPlay).setOnClickListener {
+            val charType = CharacterType.fromCode(seg.character)
+            val tvBadge = card.findViewById<TextView>(R.id.tvBadge)
+            val lockMark = if (seg.manualOverride) "✋ " else ""
+            val pitchInfo = if (seg.pitchHz > 0f) "${seg.pitchHz.toInt()}Hz" else ""
+            val volInfo = when (seg.volumeLevel) {
+                "LOUD" -> "ខ្លាំង"
+                "SOFT" -> "តិច"
+                else -> ""
+            }
+            val detailText = listOf(pitchInfo, volInfo).filter { it.isNotEmpty() }.joinToString(" • ")
+            when {
+                activeVoiceSlot != 0 && !seg.manualOverride -> {
+                    tvBadge.text = if (activeVoiceSlot == 1) "👨 ប្រុស (Fixed)" else "👩 ស្រី (Fixed)"
+                    tvBadge.setTextColor(Color.parseColor("#94A3B8"))
+                }
+                seg.volumeLevel == "LOUD" -> {
+                    tvBadge.text = "${lockMark}🔊 ${detailText.ifEmpty { "ខ្លាំង" }}"
+                    tvBadge.setTextColor(Color.parseColor("#F59E0B"))
+                }
+                seg.volumeLevel == "SOFT" -> {
+                    tvBadge.text = "${lockMark}🤫 ${detailText.ifEmpty { "តិច" }}"
+                    tvBadge.setTextColor(Color.parseColor("#38BDF8"))
+                }
+                detailText.isNotEmpty() -> {
+                    tvBadge.text = "${lockMark}● $detailText"
+                    tvBadge.setTextColor(Color.parseColor("#10B981"))
+                }
+                else -> {
+                    tvBadge.text = "${lockMark}● Ready"
+                    tvBadge.setTextColor(Color.parseColor("#10B981"))
+                }
+            }
+
+            val btnPlay = card.findViewById<Button>(R.id.btnSegPlay)
+            val btnEdit = card.findViewById<Button>(R.id.btnSegEdit)
+
+            // Add manual character & emotion switcher button next to Play and Edit
+            val actionRow = btnPlay.parent as? LinearLayout
+            if (actionRow != null) {
+                val btnVoice = Button(this).apply {
+                    text = charType.badge
+                    textSize = 11f
+                    isAllCaps = false
+                    maxLines = 1
+                    ellipsize = TextUtils.TruncateAt.END
+                    minWidth = 0
+                    minimumWidth = 0
+                    setPadding(dpToPx(6), 0, dpToPx(6), 0)
+                    setTextColor(Color.WHITE)
+                    backgroundTintList = ColorStateList.valueOf(Color.parseColor(charType.chipColorHex))
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.35f).apply {
+                        marginEnd = margin6
+                    }
+                    setOnClickListener { showCharacterPickerDialog(seg) }
+                }
+                actionRow.addView(btnVoice, 0)
+
+                btnPlay.apply {
+                    textSize = 11f
+                    isAllCaps = false
+                    maxLines = 1
+                    minWidth = 0
+                    minimumWidth = 0
+                    setPadding(dpToPx(4), 0, dpToPx(4), 0)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.0f).apply {
+                        marginEnd = margin6
+                    }
+                }
+                btnEdit.apply {
+                    textSize = 11f
+                    isAllCaps = false
+                    maxLines = 1
+                    minWidth = 0
+                    minimumWidth = 0
+                    setPadding(dpToPx(4), 0, dpToPx(4), 0)
+                    layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.95f)
+                }
+            }
+
+            btnPlay.setOnClickListener {
                 playSingleSegment(seg)
             }
-            card.findViewById<Button>(R.id.btnSegEdit).setOnClickListener {
+            btnEdit.setOnClickListener {
                 val input = EditText(this).apply { setText(seg.kh); setTextColor(Color.BLACK) }
                 AlertDialog.Builder(this)
                     .setTitle("កែអត្ថបទឃ្លាទី ${seg.index}")
@@ -311,6 +625,7 @@ class MainActivity : AppCompatActivity() {
                     .setPositiveButton("រក្សាទុក") { _, _ ->
                         seg.kh = input.text.toString().trim()
                         seg.audioFile = null
+                        previewVideoFile = null
                         renderSegmentCards()
                     }
                     .setNegativeButton("បោះបង់", null).show()
@@ -712,6 +1027,509 @@ class MainActivity : AppCompatActivity() {
         return results.toList()
     }
 
+    private fun formatSignedPct(value: Int): String = if (value >= 0) "+$value%" else "$value%"
+
+    private fun computeMedian(values: List<Float>): Float {
+        if (values.isEmpty()) return 0f
+        val sorted = values.sorted()
+        val mid = sorted.size / 2
+        return if (sorted.size % 2 == 1) {
+            sorted[mid]
+        } else {
+            (sorted[mid - 1] + sorted[mid]) * 0.5f
+        }
+    }
+
+    /**
+     * Normalized autocorrelation pitch estimator (F0 in 70Hz..400Hz).
+     * Picks the first strong peak >= 90% of global maximum to reduce octave-halving errors,
+     * then applies parabolic interpolation for sub-sample frequency precision.
+     */
+    private fun estimatePitchAutocorrelation(frame: FloatArray, sampleRate: Int): Float {
+        val n = frame.size
+        val minLag = (sampleRate / 400).coerceAtLeast(2)
+        val maxLag = (sampleRate / 70).coerceAtMost(n - 2)
+        if (maxLag <= minLag) return 0f
+
+        val ac = DoubleArray(maxLag + 1)
+        var maxCorr = 0.0
+        for (lag in minLag..maxLag) {
+            var sum = 0.0
+            var e1 = 0.0
+            var e2 = 0.0
+            val limit = n - lag
+            var j = 0
+            while (j < limit) {
+                val a = frame[j].toDouble()
+                val b = frame[j + lag].toDouble()
+                sum += a * b
+                e1 += a * a
+                e2 += b * b
+                j++
+            }
+            val denom = sqrt(e1 * e2)
+            val corr = if (denom > 1e-8) sum / denom else 0.0
+            ac[lag] = corr
+            if (corr > maxCorr) maxCorr = corr
+        }
+
+        if (maxCorr < 0.45) return 0f
+        val threshold = maxCorr * 0.90
+        var bestLag = -1
+        for (lag in (minLag + 1) until maxLag) {
+            val c = ac[lag]
+            if (c >= threshold && c >= ac[lag - 1] && c >= ac[lag + 1]) {
+                bestLag = lag
+                break
+            }
+        }
+        if (bestLag < 0) {
+            for (lag in minLag..maxLag) {
+                if (ac[lag] == maxCorr) {
+                    bestLag = lag
+                    break
+                }
+            }
+        }
+        if (bestLag <= 0) return 0f
+
+        val refinedLag = if (bestLag in (minLag + 1) until maxLag) {
+            val l = ac[bestLag - 1]
+            val c = ac[bestLag]
+            val r = ac[bestLag + 1]
+            val d = l - 2.0 * c + r
+            if (abs(d) > 1e-8) bestLag + 0.5 * (l - r) / d else bestLag.toDouble()
+        } else {
+            bestLag.toDouble()
+        }
+        if (refinedLag <= 1.0) return 0f
+        val pitchHz = (sampleRate / refinedLag).toFloat()
+        return if (pitchHz in 70f..400f) pitchHz else 0f
+    }
+
+    /**
+     * Streams the original video's audio track with MediaExtractor + MediaCodec at 16 kHz mono
+     * and computes per-segment median Pitch (Hz) and active-speech RMS Energy without holding
+     * the whole PCM buffer in memory.
+     */
+    private fun analyzeAudioForSegments(
+        videoUri: Uri,
+        ocrItems: List<OcrSegmentCandidate>
+    ): List<SegmentAcousticStats> {
+        if (ocrItems.isEmpty()) return emptyList()
+        val count = ocrItems.size
+        val allRmsSumSq = DoubleArray(count)
+        val allFrameCount = IntArray(count)
+        val activeRmsSumSq = DoubleArray(count)
+        val activeFrameCount = IntArray(count)
+        val pitchBuckets = Array(count) { mutableListOf<Float>() }
+        val sortedOrder = ocrItems.indices.sortedBy { ocrItems[it].startMs }
+        val maxEndMs = ocrItems.maxOf { it.endMs } + 300L
+
+        val targetRate = 16000
+        val frameSize = 512
+        val hopSize = 256
+        val frameRing = FloatArray(frameSize)
+        var ringFill = 0
+        var frameIdx = 0L
+        var firstPtsMs = -1L
+        var activePtr = 0
+
+        val ext = MediaExtractor()
+        var dec: MediaCodec? = null
+        try {
+            ext.setDataSource(this, videoUri, null)
+            var track = -1
+            var fmt: MediaFormat? = null
+            for (i in 0 until ext.trackCount) {
+                val f = ext.getTrackFormat(i)
+                if (f.getString(MediaFormat.KEY_MIME)?.startsWith("audio/") == true) {
+                    track = i
+                    fmt = f
+                    break
+                }
+            }
+            if (track == -1 || fmt == null) {
+                return List(count) { SegmentAcousticStats() }
+            }
+            ext.selectTrack(track)
+
+            var srcRate = if (fmt.containsKey(MediaFormat.KEY_SAMPLE_RATE)) fmt.getInteger(MediaFormat.KEY_SAMPLE_RATE) else targetRate
+            var channels = if (fmt.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) fmt.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 1
+            val mime = fmt.getString(MediaFormat.KEY_MIME) ?: return List(count) { SegmentAcousticStats() }
+
+            dec = MediaCodec.createDecoderByType(mime)
+            dec.configure(fmt, null, null, 0)
+            dec.start()
+
+            val info = MediaCodec.BufferInfo()
+            var inputEos = false
+            var outputEos = false
+            var resampleCursor = 0.0
+            val workFrame = FloatArray(frameSize)
+
+            fun processFrame(centerMs: Long) {
+                while (activePtr < sortedOrder.size && ocrItems[sortedOrder[activePtr]].endMs < centerMs) {
+                    activePtr++
+                }
+                if (activePtr >= sortedOrder.size) return
+
+                var hasOverlap = false
+                var k = activePtr
+                while (k < sortedOrder.size) {
+                    val segIdx = sortedOrder[k]
+                    val seg = ocrItems[segIdx]
+                    if (seg.startMs > centerMs) break
+                    if (centerMs in seg.startMs..seg.endMs) {
+                        hasOverlap = true
+                        break
+                    }
+                    k++
+                }
+                if (!hasOverlap) return
+
+                var mean = 0.0
+                for (i in 0 until frameSize) mean += frameRing[i]
+                mean /= frameSize
+
+                var sumSq = 0.0
+                var zcrCount = 0
+                var prev = 0f
+                for (i in 0 until frameSize) {
+                    val v = (frameRing[i] - mean).toFloat()
+                    workFrame[i] = v
+                    sumSq += v * v
+                    if (i > 0 && ((prev >= 0f && v < 0f) || (prev < 0f && v >= 0f))) {
+                        zcrCount++
+                    }
+                    prev = v
+                }
+                val rms = sqrt(sumSq / frameSize).toFloat()
+                val zcr = zcrCount.toFloat() / frameSize
+                val isActive = rms >= 0.015f
+                var computedPitch = -1f
+
+                k = activePtr
+                while (k < sortedOrder.size) {
+                    val segIdx = sortedOrder[k]
+                    val seg = ocrItems[segIdx]
+                    if (seg.startMs > centerMs) break
+                    if (centerMs in seg.startMs..seg.endMs) {
+                        allRmsSumSq[segIdx] += rms * rms
+                        allFrameCount[segIdx]++
+                        if (isActive) {
+                            activeRmsSumSq[segIdx] += rms * rms
+                            activeFrameCount[segIdx]++
+                            if (zcr <= 0.35f && pitchBuckets[segIdx].size < 120) {
+                                if (computedPitch < 0f) {
+                                    computedPitch = estimatePitchAutocorrelation(workFrame, targetRate)
+                                }
+                                if (computedPitch in 70f..400f) {
+                                    pitchBuckets[segIdx].add(computedPitch)
+                                }
+                            }
+                        }
+                    }
+                    k++
+                }
+            }
+
+            fun pushMonoSample(sample: Float) {
+                if (ringFill < frameSize) {
+                    frameRing[ringFill++] = sample
+                    if (ringFill == frameSize) {
+                        val centerMs = firstPtsMs + ((frameIdx * hopSize + frameSize / 2) * 1000L) / targetRate
+                        processFrame(centerMs)
+                        frameIdx++
+                        System.arraycopy(frameRing, hopSize, frameRing, 0, frameSize - hopSize)
+                        ringFill = frameSize - hopSize
+                    }
+                }
+            }
+
+            while (!outputEos) {
+                if (!inputEos) {
+                    val inIdx = dec.dequeueInputBuffer(10000)
+                    if (inIdx >= 0) {
+                        val buf = dec.getInputBuffer(inIdx)!!
+                        val sz = ext.readSampleData(buf, 0)
+                        if (sz < 0) {
+                            dec.queueInputBuffer(inIdx, 0, 0, 0, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                            inputEos = true
+                        } else {
+                            dec.queueInputBuffer(inIdx, 0, sz, ext.sampleTime, 0)
+                            ext.advance()
+                        }
+                    }
+                }
+
+                var outIdx = dec.dequeueOutputBuffer(info, 10000)
+                while (outIdx >= 0 || outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                    if (outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED) {
+                        val of = dec.outputFormat
+                        if (of.containsKey(MediaFormat.KEY_SAMPLE_RATE)) srcRate = of.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        if (of.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) channels = of.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    } else if (outIdx >= 0) {
+                        val buf = dec.getOutputBuffer(outIdx)!!
+                        if (info.size > 0) {
+                            val ptsMs = (info.presentationTimeUs / 1000L).coerceAtLeast(0L)
+                            if (firstPtsMs < 0L) firstPtsMs = ptsMs
+
+                            buf.position(info.offset)
+                            buf.limit(info.offset + info.size)
+                            val chunk = ByteArray(info.size)
+                            buf.get(chunk)
+
+                            val ch = channels.coerceAtLeast(1)
+                            val frameBytes = 2 * ch
+                            val srcFrames = chunk.size / frameBytes
+                            if (srcFrames > 0) {
+                                val bb = ByteBuffer.wrap(chunk).order(ByteOrder.LITTLE_ENDIAN)
+                                if (srcRate == targetRate) {
+                                    for (i in 0 until srcFrames) {
+                                        var sum = 0
+                                        for (c in 0 until ch) {
+                                            sum += bb.getShort((i * ch + c) * 2).toInt()
+                                        }
+                                        val norm = (sum / ch) / 32768f
+                                        pushMonoSample(norm)
+                                    }
+                                } else {
+                                    val step = srcRate.toDouble() / targetRate.toDouble()
+                                    val mono = FloatArray(srcFrames)
+                                    for (i in 0 until srcFrames) {
+                                        var sum = 0
+                                        for (c in 0 until ch) {
+                                            sum += bb.getShort((i * ch + c) * 2).toInt()
+                                        }
+                                        mono[i] = (sum / ch) / 32768f
+                                    }
+                                    while (resampleCursor < srcFrames) {
+                                        val idx0 = resampleCursor.toInt().coerceIn(0, srcFrames - 1)
+                                        val idx1 = (idx0 + 1).coerceIn(0, srcFrames - 1)
+                                        val frac = (resampleCursor - idx0).toFloat()
+                                        val interpolated = mono[idx0] + (mono[idx1] - mono[idx0]) * frac
+                                        pushMonoSample(interpolated)
+                                        resampleCursor += step
+                                    }
+                                    resampleCursor -= srcFrames
+                                }
+                            }
+
+                            if (ptsMs > maxEndMs) {
+                                outputEos = true
+                            }
+                        }
+                        dec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            outputEos = true
+                            break
+                        }
+                        if (outputEos) break
+                    }
+                    outIdx = dec.dequeueOutputBuffer(info, 0)
+                }
+            }
+        } catch (_: Exception) {
+            // Gracefully fall back if video has no decodable audio track
+        } finally {
+            try { dec?.stop() } catch (_: Exception) {}
+            try { dec?.release() } catch (_: Exception) {}
+            try { ext.release() } catch (_: Exception) {}
+        }
+
+        return List(count) { i ->
+            val rms = when {
+                activeFrameCount[i] >= 2 -> sqrt(activeRmsSumSq[i] / activeFrameCount[i]).toFloat()
+                allFrameCount[i] > 0 -> sqrt(allRmsSumSq[i] / allFrameCount[i]).toFloat()
+                else -> 0f
+            }
+            val pitches = pitchBuckets[i]
+            val medianPitch = if (pitches.isNotEmpty()) computeMedian(pitches) else 0f
+            SegmentAcousticStats(
+                medianPitchHz = medianPitch,
+                rmsEnergy = rms,
+                voicedFrames = pitches.size
+            )
+        }
+    }
+
+    /**
+     * Whole-video Smart Character Clustering & Dynamic Emotion classification:
+     * - If only 2 voice groups exist, strictly assigns Male/Female (plus loud emotion variants).
+     * - If extra high/low speakers exist (Pitch > 255Hz or < 115Hz), automatically adds Child/Elder.
+     * - Compares each segment's RMS Energy against video average to assign Loud/Shouting,
+     *   Soft/Whisper, or Normal prosody (rate, pitch, volume).
+     */
+    private fun classifySegmentsSmartVoice(
+        stats: List<SegmentAcousticStats>
+    ): Pair<List<SmartVoiceResult>, String> {
+        val validPitches = stats.filter { it.voicedFrames >= 2 && it.medianPitchHz in 70f..400f }.map { it.medianPitchHz }
+        val validRms = stats.filter { it.rmsEnergy > 0.005f }.map { it.rmsEnergy }
+        val avgRms = if (validRms.isNotEmpty()) validRms.average().toFloat() else 0f
+
+        val hasChildVoice = stats.any { it.voicedFrames >= 2 && it.medianPitchHz > 255f }
+        val hasElderVoice = stats.any { it.voicedFrames >= 2 && it.medianPitchHz in 70f..114.99f }
+        val useExtendedAgeVoices = hasChildVoice || hasElderVoice
+
+        // Adaptive 2-cluster pitch boundary (1D k-means) for Male vs Female separation
+        val maleFemaleSplit = if (validPitches.size >= 2) {
+            var cLow = validPitches.minOrNull() ?: 135f
+            var cHigh = validPitches.maxOrNull() ?: 220f
+            if (cHigh - cLow >= 35f) {
+                for (iter in 0 until 12) {
+                    val lowGroup = mutableListOf<Float>()
+                    val highGroup = mutableListOf<Float>()
+                    for (p in validPitches) {
+                        if (abs(p - cLow) <= abs(p - cHigh)) lowGroup.add(p) else highGroup.add(p)
+                    }
+                    if (lowGroup.isNotEmpty()) cLow = lowGroup.average().toFloat()
+                    if (highGroup.isNotEmpty()) cHigh = highGroup.average().toFloat()
+                }
+            }
+            if ((cHigh - cLow) >= 35f && cLow < 185f && cHigh >= 165f) {
+                ((cLow + cHigh) * 0.5f).coerceIn(155f, 190f)
+            } else {
+                172f
+            }
+        } else {
+            172f
+        }
+
+        val results = mutableListOf<SmartVoiceResult>()
+        var lastBaseChar = if (activeVoiceSlot == 2) CharacterType.FEMALE else CharacterType.MALE
+        var loudCount = 0
+        var softCount = 0
+        val distinctGroups = mutableSetOf<CharacterType>()
+
+        for (stat in stats) {
+            val ratio = if (avgRms > 0.005f && stat.rmsEnergy > 0.005f) {
+                stat.rmsEnergy / avgRms
+            } else {
+                1.0f
+            }
+            val volumeLevel = when {
+                ratio >= 1.28f -> "LOUD"
+                ratio <= 0.72f -> "SOFT"
+                else -> "NORMAL"
+            }
+            if (volumeLevel == "LOUD") loudCount++
+            if (volumeLevel == "SOFT") softCount++
+
+            val baseChar = if (stat.voicedFrames >= 2 && stat.medianPitchHz in 70f..400f) {
+                val p = stat.medianPitchHz
+                when {
+                    // Distinguish shouting adult woman from calm child, and roaring boss from calm elder
+                    useExtendedAgeVoices && p > 255f && (volumeLevel != "LOUD" || p > 290f) -> CharacterType.CHILD
+                    useExtendedAgeVoices && p < 115f && (volumeLevel != "LOUD" || p < 100f) -> CharacterType.ELDER
+                    p >= maleFemaleSplit -> CharacterType.FEMALE
+                    else -> CharacterType.MALE
+                }
+            } else {
+                lastBaseChar
+            }
+            if (baseChar == CharacterType.MALE || baseChar == CharacterType.FEMALE) {
+                lastBaseChar = baseChar
+            }
+            distinctGroups.add(baseChar)
+
+            val (finalChar, acting, prosody) = when (baseChar) {
+                CharacterType.MALE -> when (volumeLevel) {
+                    "LOUD" -> Triple(
+                        CharacterType.BOSS_MALE,
+                        "😎 បងធំ/គំហក",
+                        EdgeProsody(rate = "+8%", pitch = "-10%", volume = "+30%")
+                    )
+                    "SOFT" -> Triple(
+                        CharacterType.MALE,
+                        "🤫 និយាយតិច/ខ្សឹប",
+                        EdgeProsody(rate = "-5%", pitch = "+0%", volume = "-15%")
+                    )
+                    else -> Triple(
+                        CharacterType.MALE,
+                        "និយាយធម្មជាតិ",
+                        EdgeProsody(rate = "+0%", pitch = "+0%", volume = "+0%")
+                    )
+                }
+                CharacterType.FEMALE -> when (volumeLevel) {
+                    "LOUD" -> Triple(
+                        CharacterType.SCREAM_FEMALE,
+                        "😱 ស្រីស្រែក/ខឹង",
+                        EdgeProsody(rate = "+10%", pitch = "+12%", volume = "+25%")
+                    )
+                    "SOFT" -> Triple(
+                        CharacterType.FEMALE,
+                        "🤫 និយាយតិច/ខ្សឹប",
+                        EdgeProsody(rate = "-5%", pitch = "+0%", volume = "-15%")
+                    )
+                    else -> Triple(
+                        CharacterType.FEMALE,
+                        "និយាយធម្មជាតិ",
+                        EdgeProsody(rate = "+0%", pitch = "+0%", volume = "+0%")
+                    )
+                }
+                CharacterType.CHILD -> when (volumeLevel) {
+                    "LOUD" -> Triple(
+                        CharacterType.CHILD,
+                        "🧒 ក្មេងស្រែក/រំភើប",
+                        EdgeProsody(rate = "+10%", pitch = "+22%", volume = "+25%")
+                    )
+                    "SOFT" -> Triple(
+                        CharacterType.CHILD,
+                        "🧒 ក្មេងខ្សឹប/ស្រទន់",
+                        EdgeProsody(rate = "-5%", pitch = "+18%", volume = "-15%")
+                    )
+                    else -> Triple(
+                        CharacterType.CHILD,
+                        "🧒 ក្មេងធម្មជាតិ",
+                        EdgeProsody(rate = "+6%", pitch = "+18%", volume = "+0%")
+                    )
+                }
+                CharacterType.ELDER -> when (volumeLevel) {
+                    "LOUD" -> Triple(
+                        CharacterType.ELDER,
+                        "👴 ចាស់គំហក/ខឹង",
+                        EdgeProsody(rate = "-2%", pitch = "-16%", volume = "+25%")
+                    )
+                    "SOFT" -> Triple(
+                        CharacterType.ELDER,
+                        "👴 ចាស់និយាយតិចៗ",
+                        EdgeProsody(rate = "-15%", pitch = "-14%", volume = "-15%")
+                    )
+                    else -> Triple(
+                        CharacterType.ELDER,
+                        "👴 ចាស់ធម្មជាតិ",
+                        EdgeProsody(rate = "-10%", pitch = "-14%", volume = "+0%")
+                    )
+                }
+                else -> Triple(
+                    baseChar,
+                    "និយាយធម្មជាតិ",
+                    EdgeProsody(
+                        rate = formatSignedPct(baseChar.baseRatePct),
+                        pitch = formatSignedPct(baseChar.basePitchPct),
+                        volume = formatSignedPct(baseChar.baseVolumePct)
+                    )
+                )
+            }
+
+            results.add(
+                SmartVoiceResult(
+                    character = finalChar,
+                    acting = acting,
+                    volumeLevel = volumeLevel,
+                    prosody = prosody,
+                    pitchHz = stat.medianPitchHz,
+                    rmsEnergy = stat.rmsEnergy
+                )
+            )
+        }
+
+        val groupNames = distinctGroups.joinToString("/") { it.badge }
+        val summary = "តួអង្គ: $groupNames | ខ្លាំង: $loudCount, តិច: $softCount"
+        return results to summary
+    }
+
     private fun analyzeVideoToSegments(videoUri: Uri) {
         Thread {
             try {
@@ -722,6 +1540,10 @@ class MainActivity : AppCompatActivity() {
                     return@Thread
                 }
 
+                safeStatus("🎙️ កំពុងវិភាគសំឡេងដើម (Pitch & RMS Energy) ទាំង ${ocrItems.size} ឃ្លា...")
+                val acousticStats = analyzeAudioForSegments(videoUri, ocrItems)
+                val (smartVoices, voiceSummary) = classifySegmentsSmartVoice(acousticStats)
+
                 safeStatus("🌐 រកឃើញ ${ocrItems.size} ឃ្លា — កំពុងបកប្រែជាភាសាខ្មែរ (Google Translate Free)...")
                 val srcTexts = ocrItems.map { it.text }
                 val khTexts = translateTextsBatchWithGoogleFree(srcTexts)
@@ -730,6 +1552,7 @@ class MainActivity : AppCompatActivity() {
                 var translatedCount = 0
                 for (i in ocrItems.indices) {
                     val item = ocrItems[i]
+                    val smart = smartVoices[i]
                     val kh = khTexts.getOrNull(i)?.trim().orEmpty()
                     if (kh.isNotEmpty()) translatedCount++
                     val timeRange = "${formatTimestampMs(item.startMs)} - ${formatTimestampMs(item.endMs)}"
@@ -739,9 +1562,16 @@ class MainActivity : AppCompatActivity() {
                             time = timeRange,
                             src = item.text,
                             kh = if (kh.isNotEmpty()) kh else item.text,
-                            character = if (activeVoiceSlot == 1) "MALE" else "FEMALE",
-                            acting = "និយាយធម្មជាតិ",
-                            vocalDelivery = ""
+                            character = smart.character.code,
+                            acting = smart.acting,
+                            vocalDelivery = smart.volumeLevel,
+                            pitchHz = smart.pitchHz,
+                            rmsEnergy = smart.rmsEnergy,
+                            volumeLevel = smart.volumeLevel,
+                            prosodyVolume = smart.prosody.volume,
+                            prosodyPitch = smart.prosody.pitch,
+                            prosodyRate = smart.prosody.rate,
+                            manualOverride = false
                         )
                     )
                 }
@@ -750,14 +1580,13 @@ class MainActivity : AppCompatActivity() {
                 segments.addAll(finalSegments)
                 previewVideoFile = null
 
-                val activeVoiceLabel = voiceProfiles[activeVoiceSlot]?.label ?: "Edge TTS"
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     renderSegmentCards()
                     tvStatus.text = if (translatedCount == finalSegments.size) {
-                        "✅ ចាប់អក្សរ & បកប្រែបាន ${segments.size} ឃ្លា (100% Free | $activeVoiceLabel)!"
+                        "✅ បាន ${segments.size} ឃ្លា | $voiceSummary"
                     } else {
-                        "⚠️ បកប្រែបាន $translatedCount/${finalSegments.size} ឃ្លា (សូមពិនិត្យអ៊ីនធឺណិតសម្រាប់ឃ្លាដែលនៅសល់)"
+                        "⚠️ បកប្រែបាន $translatedCount/${finalSegments.size} ឃ្លា | $voiceSummary"
                     }
                 }
             } catch (e: Exception) {
@@ -773,13 +1602,13 @@ class MainActivity : AppCompatActivity() {
         }
 
         val tvInfo = TextView(this).apply {
-            text = "100% ឥតគិតថ្លៃ (No API Key)\n• ចាប់អក្សរចិន: Google ML Kit OCR (Offline)\n• បកប្រែខ្មែរ: Google Translate (Free)\n• សំឡេងនិយាយ: Microsoft Edge Khmer Neural TTS"
+            text = "100% ឥតគិតថ្លៃ (No API Key)\n• ចាប់អក្សរចិន: Google ML Kit OCR (Offline)\n• វិភាគតួអង្គ & អារម្មណ៍: Pitch + RMS Energy (On-Device)\n• បកប្រែខ្មែរ: Google Translate (Free)\n• សំឡេងនិយាយ: Microsoft Edge Khmer Neural TTS"
             textSize = 13f
             setPadding(0, 0, 0, 24)
         }
 
         val tvVoiceTitle = TextView(this).apply {
-            text = "🎙️ ជ្រើសរើសសំឡេងនិយាយខ្មែរ (Edge TTS):"
+            text = "🎙️ ជ្រើសរើសប្រព័ន្ធសំឡេងខ្មែរ (Edge TTS):"
             textSize = 14f
             setPadding(0, 0, 0, 12)
         }
@@ -787,31 +1616,42 @@ class MainActivity : AppCompatActivity() {
         val radioGroup = RadioGroup(this).apply {
             orientation = RadioGroup.VERTICAL
         }
+        val rbAuto = RadioButton(this).apply {
+            id = 0
+            text = "🧠 Auto Smart Emotion (ស្វ័យប្រវត្តិតាមតួអង្គ & អារម្មណ៍) [Default]"
+            textSize = 14f
+            setPadding(8, 12, 8, 12)
+        }
         val rbMale = RadioButton(this).apply {
             id = 1
-            text = "🤖 សំឡេងប្រុសខ្មែរ — km-KH-PisethNeural"
+            text = "👨 សំឡេងប្រុសខ្មែរ — km-KH-PisethNeural"
             textSize = 14f
             setPadding(8, 12, 8, 12)
         }
         val rbFemale = RadioButton(this).apply {
             id = 2
-            text = "🎙️ សំឡេងស្រីខ្មែរ — km-KH-SreymomNeural"
+            text = "👩 សំឡេងស្រីខ្មែរ — km-KH-SreymomNeural"
             textSize = 14f
             setPadding(8, 12, 8, 12)
         }
+        radioGroup.addView(rbAuto)
         radioGroup.addView(rbMale)
         radioGroup.addView(rbFemale)
-        radioGroup.check(if (activeVoiceSlot == 2) 2 else 1)
+        radioGroup.check(activeVoiceSlot.coerceIn(0, 2))
 
         layout.addView(tvInfo)
         layout.addView(tvVoiceTitle)
         layout.addView(radioGroup)
 
         AlertDialog.Builder(this)
-            .setTitle("🎙️ Voice Settings (Edge TTS)")
+            .setTitle("🎙️ Voice Settings (Smart Emotion)")
             .setView(layout)
             .setPositiveButton("រក្សាទុក") { _, _ ->
-                val chosenSlot = if (radioGroup.checkedRadioButtonId == 2) 2 else 1
+                val chosenSlot = when (radioGroup.checkedRadioButtonId) {
+                    1 -> 1
+                    2 -> 2
+                    else -> 0
+                }
                 selectVoiceProfile(chosenSlot)
             }
             .setNegativeButton("បោះបង់", null)
@@ -856,12 +1696,27 @@ class MainActivity : AppCompatActivity() {
     private fun buildEdgeProsody(acting: String, vocalDelivery: String): Pair<String, String> {
         val cue = "$acting $vocalDelivery".lowercase(Locale.ROOT)
         return when {
-            cue.contains("ខឹង") || cue.contains("angry") || cue.contains("sharp") -> "+6%" to "-3%"
+            cue.contains("ខឹង") || cue.contains("angry") || cue.contains("sharp") || cue.contains("គំហក") -> "+6%" to "-3%"
             cue.contains("រំភើប") || cue.contains("សប្បាយ") || cue.contains("excited") || cue.contains("happy") -> "+6%" to "+4%"
             cue.contains("យំ") || cue.contains("សោកសៅ") || cue.contains("sad") || cue.contains("cry") -> "-8%" to "-4%"
-            cue.contains("ខ្សឹប") || cue.contains("whisper") || cue.contains("gentle") || cue.contains("ស្រទន់") -> "-6%" to "-2%"
+            cue.contains("ខ្សឹប") || cue.contains("whisper") || cue.contains("gentle") || cue.contains("ស្រទន់") -> "-5%" to "+0%"
             else -> "+0%" to "+0%"
         }
+    }
+
+    private fun resolveSegmentVoiceAndProsody(seg: DubSegment): Pair<String, EdgeProsody> {
+        val charType = CharacterType.fromCode(seg.character)
+        if (activeVoiceSlot == 0 || seg.manualOverride) {
+            val prosody = EdgeProsody(
+                rate = seg.prosodyRate.ifEmpty { formatSignedPct(charType.baseRatePct) },
+                pitch = seg.prosodyPitch.ifEmpty { formatSignedPct(charType.basePitchPct) },
+                volume = seg.prosodyVolume.ifEmpty { formatSignedPct(charType.baseVolumePct) }
+            )
+            return charType.voiceName to prosody
+        }
+        val fixedVoice = voiceProfiles[activeVoiceSlot]?.prebuiltVoice ?: "km-KH-PisethNeural"
+        val (rate, pitch) = buildEdgeProsody(seg.acting, seg.vocalDelivery)
+        return fixedVoice to EdgeProsody(rate = rate, pitch = pitch, volume = "+0%")
     }
 
     private fun escapeXml(s: String): String = s
@@ -874,8 +1729,7 @@ class MainActivity : AppCompatActivity() {
     private fun fetchEdgeNeuralTtsMp3(
         text: String,
         voiceName: String,
-        acting: String = "",
-        vocalDelivery: String = ""
+        prosody: EdgeProsody
     ): ByteArray {
         val cleanText = text.replace(Regex("\\s+"), " ").trim()
         if (cleanText.isEmpty()) return ByteArray(0)
@@ -892,9 +1746,8 @@ class MainActivity : AppCompatActivity() {
                 timeZone = TimeZone.getTimeZone("UTC")
             }
             val timestamp = sdf.format(Date())
-            val (rateStr, pitchStr) = buildEdgeProsody(acting, vocalDelivery)
             val ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='km-KH'>" +
-                "<voice name='$voiceName'><prosody rate='$rateStr' pitch='$pitchStr'>${escapeXml(cleanText)}</prosody></voice></speak>"
+                "<voice name='$voiceName'><prosody rate='${prosody.rate}' pitch='${prosody.pitch}' volume='${prosody.volume}'>${escapeXml(cleanText)}</prosody></voice></speak>"
 
             val audioOut = ByteArrayOutputStream()
             val latch = CountDownLatch(1)
@@ -991,20 +1844,22 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun ensureSegmentAudio(seg: DubSegment): File? {
-        val existing = seg.audioFile
-        if (existing != null && existing.exists() && existing.length() > 128) return existing
+        val (voiceName, prosody) = resolveSegmentVoiceAndProsody(seg)
+        val voiceTag = "${voiceName}_${prosody.rate}_${prosody.pitch}_${prosody.volume}"
+            .replace(Regex("[^a-zA-Z0-9_-]"), "")
+        val targetFile = File(cacheDir, "seg_${seg.index}_v${activeVoiceSlot}_${voiceTag}.mp3")
 
-        val slot = activeVoiceSlot
-        val profile = voiceProfiles[slot]
-        val voiceName = profile?.prebuiltVoice ?: "km-KH-PisethNeural"
+        val existing = seg.audioFile
+        if (existing != null && existing.name == targetFile.name && existing.exists() && existing.length() > 128) {
+            return existing
+        }
 
         // Microsoft Edge Neural Khmer TTS (km-KH-PisethNeural / km-KH-SreymomNeural)
-        val mp3Bytes = fetchEdgeNeuralTtsMp3(seg.kh, voiceName, seg.acting, seg.vocalDelivery)
+        val mp3Bytes = fetchEdgeNeuralTtsMp3(seg.kh, voiceName, prosody)
         if (mp3Bytes.isNotEmpty()) {
-            val f = File(cacheDir, "seg_${seg.index}_v${slot}.mp3")
-            FileOutputStream(f).use { it.write(mp3Bytes) }
-            seg.audioFile = f
-            return f
+            FileOutputStream(targetFile).use { it.write(mp3Bytes) }
+            seg.audioFile = targetFile
+            return targetFile
         }
         return null
     }
@@ -1069,7 +1924,8 @@ class MainActivity : AppCompatActivity() {
     private fun playSingleSegment(seg: DubSegment) {
         stopPreviewSync()
         try { if (videoView.isPlaying) videoView.pause() } catch (_: Exception) {}
-        tvStatus.text = "⏳ កំពុងបង្កើតសំឡេងខ្មែរឃ្លាទី ${seg.index}..."
+        val charBadge = CharacterType.fromCode(seg.character).badge
+        tvStatus.text = "⏳ កំពុងបង្កើតសំឡេងឃ្លាទី ${seg.index} ($charBadge)..."
         Thread {
             try {
                 val audioFile = ensureSegmentAudio(seg)
@@ -1077,10 +1933,16 @@ class MainActivity : AppCompatActivity() {
                     safeStatus("⚠️ មិនអាចបង្កើតសំឡេងឃ្លាទី ${seg.index} បានទេ (សូមពិនិត្យអ៊ីនធឺណិត)")
                     return@Thread
                 }
+                val (_, prosody) = resolveSegmentVoiceAndProsody(seg)
+                val label = if (activeVoiceSlot == 0 || seg.manualOverride) {
+                    "$charBadge • vol=${prosody.volume}"
+                } else {
+                    voiceProfiles[activeVoiceSlot]?.label ?: charBadge
+                }
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
-                    playAudioFile(audioFile, "▶ កំពុងចាក់ឃ្លាទី ${seg.index}") {
-                        tvStatus.text = "✅ ចាក់ចប់ឃ្លាទី ${seg.index}"
+                    playAudioFile(audioFile, "▶ កំពុងចាក់ឃ្លាទី ${seg.index} ($label)") {
+                        tvStatus.text = "✅ ចាក់ចប់ឃ្លាទី ${seg.index} ($label)"
                     }
                 }
             } catch (e: Exception) { safeStatus("Error សំឡេង: ${e.message}") }
