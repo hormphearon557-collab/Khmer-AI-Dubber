@@ -2,6 +2,9 @@ package com.khmer.dub
 
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ClipData
+import android.content.ClipboardManager
+import android.content.Context
 import android.content.Intent
 import android.content.res.ColorStateList
 import android.graphics.Bitmap
@@ -14,8 +17,12 @@ import android.os.Environment
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.speech.tts.TextToSpeech
+import android.speech.tts.UtteranceProgressListener
+import android.text.InputType
 import android.text.TextUtils
 import android.util.Base64
+import android.view.Gravity
 import android.view.LayoutInflater
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
@@ -39,11 +46,13 @@ import java.net.URLEncoder
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import java.security.MessageDigest
+import java.security.SecureRandom
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
 import java.util.TimeZone
 import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.CountDownLatch
 import java.util.concurrent.TimeUnit
 import kotlin.math.PI
@@ -60,6 +69,8 @@ enum class CharacterType(
     val basePitchPct: Int,
     val baseRatePct: Int,
     val baseVolumePct: Int,
+    val ttsPitch: Float,
+    val ttsRate: Float,
     val chipColorHex: String
 ) {
     MALE(
@@ -70,6 +81,8 @@ enum class CharacterType(
         basePitchPct = 0,
         baseRatePct = 0,
         baseVolumePct = 0,
+        ttsPitch = 0.85f,
+        ttsRate = 0.98f,
         chipColorHex = "#1E3A5F"
     ),
     BOSS_MALE(
@@ -80,6 +93,8 @@ enum class CharacterType(
         basePitchPct = -10,
         baseRatePct = 8,
         baseVolumePct = 30,
+        ttsPitch = 0.72f,
+        ttsRate = 1.08f,
         chipColorHex = "#7C2D12"
     ),
     FEMALE(
@@ -90,6 +105,8 @@ enum class CharacterType(
         basePitchPct = 0,
         baseRatePct = 0,
         baseVolumePct = 0,
+        ttsPitch = 1.12f,
+        ttsRate = 1.00f,
         chipColorHex = "#581C87"
     ),
     SCREAM_FEMALE(
@@ -100,6 +117,8 @@ enum class CharacterType(
         basePitchPct = 12,
         baseRatePct = 10,
         baseVolumePct = 25,
+        ttsPitch = 1.30f,
+        ttsRate = 1.12f,
         chipColorHex = "#831843"
     ),
     CHILD(
@@ -110,6 +129,8 @@ enum class CharacterType(
         basePitchPct = 18,
         baseRatePct = 6,
         baseVolumePct = 0,
+        ttsPitch = 1.48f,
+        ttsRate = 1.08f,
         chipColorHex = "#065F46"
     ),
     ELDER(
@@ -120,6 +141,8 @@ enum class CharacterType(
         basePitchPct = -14,
         baseRatePct = -10,
         baseVolumePct = 0,
+        ttsPitch = 0.68f,
+        ttsRate = 0.82f,
         chipColorHex = "#44403C"
     );
 
@@ -193,6 +216,8 @@ class MainActivity : AppCompatActivity() {
     private var btnVoiceAuto: Button? = null
     private lateinit var btnVoiceAi: Button
     private lateinit var btnVoiceHuman: Button
+    private var btnCopyChinese: Button? = null
+    private var btnPasteKhmer: Button? = null
     private lateinit var tvVoiceSpeed: TextView
     private lateinit var seekVoiceSpeed: SeekBar
 
@@ -206,6 +231,20 @@ class MainActivity : AppCompatActivity() {
     private var previewTicker: Runnable? = null
     private var lastTriggeredSegmentIdx = -1
     private var lastVideoPosMs = -1
+
+    // Android on-device TextToSpeech fallback (Locale("km", "KH"))
+    private var androidTts: TextToSpeech? = null
+    @Volatile private var androidTtsReady = false
+    @Volatile private var androidTtsKmSupported = false
+    private val androidTtsInitLock = Any()
+    private val androidTtsSynthLock = Any()
+    private val ttsUtteranceLatches = ConcurrentHashMap<String, CountDownLatch>()
+    private val ttsUtteranceResults = ConcurrentHashMap<String, Boolean>()
+
+    // Edge TTS v2 DRM state
+    @Volatile private var edgeClockSkewSeconds = 0.0
+    @Volatile private var lastEdgeTtsError = ""
+    private val secureRandom = SecureRandom()
 
     // 0 = Auto Smart Emotion (Default), 1 = Piseth (Male), 2 = Sreymom (Female)
     private var activeVoiceSlot = 0
@@ -263,6 +302,8 @@ class MainActivity : AppCompatActivity() {
 
         // Add "Auto Smart" button dynamically to the voice selector row as the default mode
         setupVoiceModeRow()
+        // Add Copy Chinese / Paste Khmer bar directly below the character voice bar
+        setupCopyPasteRow()
 
         activeVoiceSlot = prefs.getInt("voice_mode_slot", 0).coerceIn(0, 2)
         voiceSpeed = prefs.getFloat("voice_speed", 1.0f).coerceIn(0.5f, 2.0f)
@@ -423,6 +464,264 @@ class MainActivity : AppCompatActivity() {
             setPadding(dpToPx(4), 0, dpToPx(4), 0)
             layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.9f)
         }
+    }
+
+    private fun setupCopyPasteRow() {
+        val voiceRow = btnVoiceAi.parent as? LinearLayout ?: return
+        val rootLayout = voiceRow.parent as? LinearLayout ?: return
+        val insertIdx = rootLayout.indexOfChild(voiceRow) + 1
+
+        // Tighten gap between the voice row and Copy/Paste row
+        (voiceRow.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
+            lp.bottomMargin = dpToPx(4)
+            voiceRow.layoutParams = lp
+        }
+
+        val copyPasteRow = LinearLayout(this).apply {
+            orientation = LinearLayout.HORIZONTAL
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                dpToPx(36)
+            ).apply {
+                bottomMargin = dpToPx(6)
+            }
+        }
+
+        val copyBtn = Button(this).apply {
+            text = "📋 Copy ចិន"
+            textSize = 11.5f
+            isAllCaps = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dpToPx(6), 0, dpToPx(6), 0)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#E2E8F0"))
+            backgroundTintList = ColorStateList.valueOf(Color.parseColor("#1E3A5F"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.0f).apply {
+                marginEnd = dpToPx(4)
+            }
+            setOnClickListener { copyChineseSubtitlesToClipboard() }
+        }
+
+        val pasteBtn = Button(this).apply {
+            text = "📥 Paste ខ្មែរ"
+            textSize = 11.5f
+            isAllCaps = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dpToPx(6), 0, dpToPx(6), 0)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(Color.parseColor("#E2E8F0"))
+            backgroundTintList = ColorStateList.valueOf(Color.parseColor("#065F46"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.0f).apply {
+                marginStart = dpToPx(4)
+            }
+            setOnClickListener { showPasteKhmerDialog() }
+        }
+
+        copyPasteRow.addView(copyBtn)
+        copyPasteRow.addView(pasteBtn)
+        rootLayout.addView(copyPasteRow, insertIdx)
+
+        btnCopyChinese = copyBtn
+        btnPasteKhmer = pasteBtn
+    }
+
+    private fun readClipboardText(): String {
+        return try {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as? ClipboardManager ?: return ""
+            val clip = clipboard.primaryClip ?: return ""
+            if (clip.itemCount <= 0) return ""
+            clip.getItemAt(0).coerceToText(this)?.toString().orEmpty()
+        } catch (_: Exception) {
+            ""
+        }
+    }
+
+    private fun copyChineseSubtitlesToClipboard() {
+        if (segments.isEmpty()) {
+            Toast.makeText(this, "មិនទាន់មានឃ្លាអក្សរចិនទេ! សូមចុច '✨ បកប្រែ' សិន", Toast.LENGTH_SHORT).show()
+            return
+        }
+        val payload = buildString {
+            append("សូមបកប្រែអត្ថបទចិនខាងក្រោមទៅជាភាសាខ្មែរឱ្យបានធម្មជាតិ ដូចមនុស្សនិយាយក្នុងរឿង។ សូមរក្សាលេខរៀង (1., 2., 3....) ឱ្យត្រូវតាមឃ្លានីមួយៗ និងកុំបន្ថែមពាក្យពន្យល់៖\n\n")
+            for (seg in segments) {
+                val srcClean = seg.src.replace("\n", " ").trim()
+                append("${seg.index}. $srcClean\n")
+            }
+        }.trimEnd()
+
+        try {
+            val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+            clipboard.setPrimaryClip(ClipData.newPlainText("KhmerDub Chinese SRC", payload))
+            val msg = "📋 បាន Copy អក្សរចិន ${segments.size} ឃ្លា! យកទៅ Paste ឱ្យ AI បកប្រែបានភ្លាម"
+            tvStatus.text = msg
+            Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+        } catch (e: Exception) {
+            safeStatus("⚠️ មិនអាច Copy បានទេ: ${e.message}")
+        }
+    }
+
+    private fun normalizeDigitsToAscii(s: String): String {
+        val sb = StringBuilder(s.length)
+        for (ch in s) {
+            when (ch) {
+                in '០'..'៩' -> sb.append(('0'.code + (ch.code - '០'.code)).toChar())
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun parsePastedKhmerLines(raw: String, validIndices: Set<Int>): Map<Int, String> {
+        val lines = raw.replace("\r\n", "\n").replace("\r", "\n")
+            .split("\n")
+            .map { it.trim() }
+            .filter { it.isNotEmpty() && !it.startsWith("```") }
+        if (lines.isEmpty() || validIndices.isEmpty()) return emptyMap()
+
+        // Regex matches: "1. text", "1) text", "[1] text", "**1.** text", "1៖ text", "1: text", "1 - text"
+        // Avoids matching timestamps like "00:05" via :(?!\d)
+        val numberedRegex = Regex("^\\*{0,2}\\[?\\s*([0-9០-៩]{1,4})\\s*(?:[\\.)\\]៖、–—]|:(?!\\d)|\\s+-\\s+)\\s*\\*{0,2}\\s*(.*)$")
+        val numberedMap = linkedMapOf<Int, StringBuilder>()
+        var lastMatchedIdx: Int? = null
+        var matchedLines = 0
+
+        for (line in lines) {
+            val match = numberedRegex.find(line)
+            if (match != null) {
+                val idxNum = normalizeDigitsToAscii(match.groupValues[1]).toIntOrNull()
+                if (idxNum != null && idxNum in validIndices) {
+                    val text = match.groupValues[2].trim()
+                    numberedMap[idxNum] = StringBuilder(text)
+                    lastMatchedIdx = idxNum
+                    matchedLines++
+                    continue
+                }
+            }
+            if (lastMatchedIdx != null) {
+                // Continuation line belonging to the previous numbered subtitle
+                val prev = numberedMap[lastMatchedIdx]
+                if (prev != null) {
+                    if (prev.isNotEmpty()) prev.append(" ")
+                    prev.append(line)
+                }
+            }
+        }
+
+        if (matchedLines >= 1) {
+            return numberedMap
+                .mapValues { (_, sb) -> sb.toString().trim().removeSurrounding("**").trim() }
+                .filterValues { it.isNotEmpty() }
+        }
+
+        // Fallback: plain line-by-line mapping preserving order
+        val bulletRegex = Regex("^[\\-•*]+\\s+")
+        val orderedIndices = validIndices.sorted()
+        val lineMap = linkedMapOf<Int, String>()
+        val count = minOf(lines.size, orderedIndices.size)
+        for (i in 0 until count) {
+            val cleaned = lines[i].replace(bulletRegex, "").trim()
+            if (cleaned.isNotEmpty()) {
+                lineMap[orderedIndices[i]] = cleaned
+            }
+        }
+        return lineMap
+    }
+
+    private fun applyPastedKhmerText(rawText: String): Int {
+        if (segments.isEmpty()) return 0
+        val validIndices = segments.map { it.index }.toSet()
+        val parsed = parsePastedKhmerLines(rawText, validIndices)
+        if (parsed.isEmpty()) return 0
+
+        var updatedCount = 0
+        for (seg in segments) {
+            val newKh = parsed[seg.index]?.trim().orEmpty()
+            if (newKh.isNotEmpty()) {
+                seg.kh = newKh
+                seg.audioFile = null // Force regenerating audio for updated Khmer text
+                updatedCount++
+            }
+        }
+
+        if (updatedCount > 0) {
+            stopPreviewSync()
+            previewVideoFile = null
+            renderSegmentCards()
+            val msg = "✅ បានជំនួសអក្សរខ្មែរ $updatedCount/${segments.size} ឃ្លា (Timestamp & តួអង្គនៅដដែល)"
+            tvStatus.text = msg
+            Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+        }
+        return updatedCount
+    }
+
+    private fun showPasteKhmerDialog() {
+        if (segments.isEmpty()) {
+            Toast.makeText(this, "មិនទាន់មានឃ្លាវីដេអូទេ! សូមចុច '✨ បកប្រែ' សិន", Toast.LENGTH_SHORT).show()
+            return
+        }
+
+        val clipText = readClipboardText().trim()
+        val container = LinearLayout(this).apply {
+            orientation = LinearLayout.VERTICAL
+            setPadding(dpToPx(16), dpToPx(10), dpToPx(16), dpToPx(4))
+        }
+
+        val tvHint = TextView(this).apply {
+            text = "ទម្រង់៖ 1. អត្ថបទខ្មែរ  2. ... ឬតាមបន្ទាត់នីមួយៗ\n(រក្សាទុក Timestamp និងតួអង្គ ប្រុស/ស្រី ដដែល)"
+            textSize = 12f
+            setPadding(0, 0, 0, dpToPx(8))
+        }
+
+        val input = EditText(this).apply {
+            hint = "Paste អត្ថបទខ្មែរនៅទីនេះ..."
+            inputType = InputType.TYPE_CLASS_TEXT or InputType.TYPE_TEXT_FLAG_MULTI_LINE or InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS
+            gravity = Gravity.TOP or Gravity.START
+            minLines = 6
+            maxLines = 12
+            isVerticalScrollBarEnabled = true
+            setTextColor(Color.BLACK)
+            if (clipText.isNotEmpty()) setText(clipText)
+        }
+
+        container.addView(tvHint)
+        container.addView(input)
+
+        val dialog = AlertDialog.Builder(this)
+            .setTitle("📥 Paste អក្សរខ្មែរ (${segments.size} ឃ្លា)")
+            .setView(container)
+            .setPositiveButton("ជំនួសអក្សរខ្មែរ") { _, _ ->
+                val raw = input.text.toString()
+                if (raw.isBlank()) {
+                    Toast.makeText(this, "សូម Paste អត្ថបទខ្មែរជាមុនសិន!", Toast.LENGTH_SHORT).show()
+                } else {
+                    val updated = applyPastedKhmerText(raw)
+                    if (updated == 0) {
+                        Toast.makeText(this, "⚠️ មិនអាចបំបែកអត្ថបទបានទេ (សូមប្រើទម្រង់ 1., 2., 3.)", Toast.LENGTH_LONG).show()
+                    }
+                }
+            }
+            .setNeutralButton("📋 Clipboard", null)
+            .setNegativeButton("បោះបង់", null)
+            .create()
+
+        dialog.setOnShowListener {
+            dialog.getButton(AlertDialog.BUTTON_NEUTRAL).setOnClickListener {
+                val latest = readClipboardText().trim()
+                if (latest.isNotEmpty()) {
+                    input.setText(latest)
+                    input.setSelection(latest.length)
+                } else {
+                    Toast.makeText(this, "Clipboard ទទេ!", Toast.LENGTH_SHORT).show()
+                }
+            }
+        }
+        dialog.show()
     }
 
     private fun formatSpeed(speed: Float): String {
@@ -1603,7 +1902,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val tvInfo = TextView(this).apply {
-            text = "100% ឥតគិតថ្លៃ (No API Key)\n• ចាប់អក្សរចិន: Google ML Kit OCR (Offline)\n• វិភាគតួអង្គ & អារម្មណ៍: Pitch + RMS Energy (On-Device)\n• បកប្រែខ្មែរ: Google Translate (Free)\n• សំឡេងនិយាយ: Microsoft Edge Khmer Neural TTS"
+            text = "100% ឥតគិតថ្លៃ (No API Key)\n• ចាប់អក្សរចិន: Google ML Kit OCR (Offline)\n• វិភាគតួអង្គ & អារម្មណ៍: Pitch + RMS Energy (On-Device)\n• បកប្រែខ្មែរ: Google Translate Free / Copy-Paste AI\n• សំឡេងនិយាយ: Microsoft Edge Khmer Neural (v2) + Fallback Phone TTS (km-KH)"
             textSize = 13f
             setPadding(0, 0, 0, 24)
         }
@@ -1684,14 +1983,116 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun generateSecMsGec(): String {
+    private fun rol16(x: Int): Int = (x shl 16) or (x ushr 16)
+
+    private fun gecSwapTerm(word: Int, key: Int, a: Int, b: Int, c: Int): Int {
+        val sum = (word * key) + (rol16(word) * a)
+        val prod = rol16(sum) * b
+        return (rol16(prod) * c) + prod
+    }
+
+    private fun gecMixTerm(value: Int, m1: Int, m2: Int, m3: Int, m4: Int): Int {
+        var v = value
+        v = rol16(v) * m1
+        v = rol16(v) * m2
+        v = rol16(v) * m3
+        v = rol16(v) * m4
+        return v
+    }
+
+    private fun computeSecMsGecCs64(message: ByteArray, digest: ByteArray): String {
+        val dBuf = ByteBuffer.wrap(digest).order(ByteOrder.LITTLE_ENDIAN)
+        val firstKey = dBuf.getInt(0) or 1
+        val secondKey = dBuf.getInt(4) or 1
+
+        val paddedLen = ((message.size + 7) / 8) * 8
+        val padded = message.copyOf(paddedLen)
+        val mBuf = ByteBuffer.wrap(padded).order(ByteOrder.LITTLE_ENDIAN)
+
+        var swapSum = 0
+        var lastSwap = 0
+        var mix = 0
+        var mixSum = 0
+
+        var o = 0
+        while (o < paddedLen) {
+            val w1 = mBuf.getInt(o)
+            val w2 = mBuf.getInt(o + 4)
+
+            val s1 = gecSwapTerm(w1, firstKey, 0xEF0569FB.toInt(), 0x76F50F34, 0xC3EFEA97.toInt())
+            lastSwap = gecSwapTerm(w2, secondKey, 0xC31713DB.toInt(), 0x1881CE3C, 0x35BD1EC9)
+            swapSum = swapSum + s1 + lastSwap
+
+            mix = gecMixTerm(
+                (mix + w1) * firstKey,
+                0xCF98B111.toInt(),
+                0x87085B9F.toInt(),
+                0x12CEB96D,
+                0x257E1D83
+            )
+            mixSum += mix
+
+            mix = gecMixTerm(
+                (mix + w2) * secondKey,
+                0xA27416F5.toInt(),
+                0xD38396FF.toInt(),
+                0x7C932B89,
+                0xBFA49F69.toInt()
+            )
+            mixSum += mix
+
+            o += 8
+        }
+
+        val outBytes = ByteBuffer.allocate(8).order(ByteOrder.LITTLE_ENDIAN)
+            .putInt(lastSwap xor mix)
+            .putInt(swapSum xor mixSum)
+            .array()
+        return outBytes.joinToString("") { "%02X".format(Locale.US, it) }
+    }
+
+    private fun generateSecMsGec(unixSecondsOverride: Double? = null): String {
+        val edgeTokenPrefix = "Copyright (C) Microsoft Corporation. All rights reserved."
+        val trustedClientToken = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
         val winEpochOffset = 11644473600L
-        var ticks = (System.currentTimeMillis() / 1000L) + winEpochOffset
+        val unixSec = unixSecondsOverride ?: ((System.currentTimeMillis() / 1000.0) + edgeClockSkewSeconds)
+        var ticks = unixSec.toLong() + winEpochOffset
         ticks -= (ticks % 300L)
+        if (ticks < 0L) ticks = 0L
         ticks *= 10_000_000L
-        val strToHash = "${ticks}6A5AA1D4EAFF4E9FB37E23D68491D6F4"
-        val digest = MessageDigest.getInstance("SHA-256").digest(strToHash.toByteArray(Charsets.US_ASCII))
-        return digest.joinToString("") { "%02X".format(it) }
+        val message = "${edgeTokenPrefix}${ticks}${trustedClientToken}".toByteArray(Charsets.US_ASCII)
+        val digest = MessageDigest.getInstance("SHA-256").digest(message)
+        val cs64Hex = computeSecMsGecCs64(message, digest)
+        val sha256Hex = digest.joinToString("") { "%02X".format(Locale.US, it) }
+        return "$cs64Hex-$sha256Hex"
+    }
+
+    private fun generateEdgeMuid(): String {
+        val bytes = ByteArray(16)
+        secureRandom.nextBytes(bytes)
+        return bytes.joinToString("") { "%02X".format(Locale.US, it) }
+    }
+
+    private fun parseHttpDateToUnixSeconds(dateHeader: String?): Double? {
+        if (dateHeader.isNullOrBlank()) return null
+        val patterns = arrayOf(
+            "EEE, dd MMM yyyy HH:mm:ss zzz",
+            "EEEE, dd-MMM-yy HH:mm:ss zzz",
+            "EEE MMM d HH:mm:ss yyyy"
+        )
+        for (pattern in patterns) {
+            try {
+                val sdf = SimpleDateFormat(pattern, Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone("UTC")
+                    isLenient = true
+                }
+                val parsed = sdf.parse(dateHeader.trim())
+                if (parsed != null) {
+                    return parsed.time / 1000.0
+                }
+            } catch (_: Exception) {}
+        }
+        return null
     }
 
     private fun buildEdgeProsody(acting: String, vocalDelivery: String): Pair<String, String> {
@@ -1720,6 +2121,192 @@ class MainActivity : AppCompatActivity() {
         return fixedVoice to EdgeProsody(rate = rate, pitch = pitch, volume = "+0%")
     }
 
+    private fun resolveAndroidTtsPitchAndRate(seg: DubSegment): Pair<Float, Float> {
+        val charType = if (activeVoiceSlot == 0 || seg.manualOverride) {
+            CharacterType.fromCode(seg.character)
+        } else if (activeVoiceSlot == 1) {
+            CharacterType.MALE
+        } else {
+            CharacterType.FEMALE
+        }
+        var pitch = charType.ttsPitch
+        var rate = charType.ttsRate
+        when (seg.volumeLevel) {
+            "LOUD" -> {
+                rate *= 1.04f
+                if (charType == CharacterType.FEMALE) pitch += 0.06f
+            }
+            "SOFT" -> {
+                rate *= 0.94f
+            }
+        }
+        return pitch.coerceIn(0.5f, 2.0f) to rate.coerceIn(0.5f, 2.0f)
+    }
+
+    private fun ensureAndroidTtsReady(): TextToSpeech? {
+        synchronized(androidTtsInitLock) {
+            androidTts?.let { existing ->
+                if (androidTtsReady) return existing
+            }
+
+            val latch = CountDownLatch(1)
+            var initStatus = TextToSpeech.ERROR
+            var created: TextToSpeech? = null
+
+            val createAction = Runnable {
+                try {
+                    created = TextToSpeech(applicationContext) { status ->
+                        initStatus = status
+                        latch.countDown()
+                    }
+                } catch (_: Exception) {
+                    latch.countDown()
+                }
+            }
+
+            if (Looper.myLooper() == Looper.getMainLooper()) {
+                // Should normally be called from a background thread; avoid deadlocking main looper
+                return androidTts
+            } else {
+                previewHandler.post(createAction)
+            }
+
+            val initialized = try {
+                latch.await(8, TimeUnit.SECONDS)
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
+                false
+            }
+
+            val tts = created
+            if (!initialized || initStatus != TextToSpeech.SUCCESS || tts == null) {
+                try { tts?.shutdown() } catch (_: Exception) {}
+                androidTts = null
+                androidTtsReady = false
+                androidTtsKmSupported = false
+                return null
+            }
+
+            var langResult = try {
+                tts.setLanguage(Locale("km", "KH"))
+            } catch (_: Exception) {
+                TextToSpeech.LANG_NOT_SUPPORTED
+            }
+            if (langResult == TextToSpeech.LANG_MISSING_DATA || langResult == TextToSpeech.LANG_NOT_SUPPORTED) {
+                langResult = try {
+                    tts.setLanguage(Locale("km"))
+                } catch (_: Exception) {
+                    TextToSpeech.LANG_NOT_SUPPORTED
+                }
+            }
+            androidTtsKmSupported =
+                langResult != TextToSpeech.LANG_MISSING_DATA && langResult != TextToSpeech.LANG_NOT_SUPPORTED
+
+            tts.setOnUtteranceProgressListener(object : UtteranceProgressListener() {
+                override fun onStart(utteranceId: String?) {}
+                override fun onDone(utteranceId: String?) {
+                    if (utteranceId != null) {
+                        ttsUtteranceResults[utteranceId] = true
+                        ttsUtteranceLatches.remove(utteranceId)?.countDown()
+                    }
+                }
+
+                @Deprecated("Deprecated in Java")
+                override fun onError(utteranceId: String?) {
+                    if (utteranceId != null) {
+                        ttsUtteranceResults[utteranceId] = false
+                        ttsUtteranceLatches.remove(utteranceId)?.countDown()
+                    }
+                }
+
+                override fun onError(utteranceId: String?, errorCode: Int) {
+                    if (utteranceId != null) {
+                        ttsUtteranceResults[utteranceId] = false
+                        ttsUtteranceLatches.remove(utteranceId)?.countDown()
+                    }
+                }
+            })
+
+            androidTts = tts
+            androidTtsReady = true
+            return tts
+        }
+    }
+
+    private fun synthesizeWithAndroidTtsWav(seg: DubSegment, targetFile: File): Boolean {
+        val cleanText = seg.kh.replace(Regex("\\s+"), " ").trim()
+        if (cleanText.isEmpty()) return false
+        val tts = ensureAndroidTtsReady() ?: return false
+        val (pitch, rate) = resolveAndroidTtsPitchAndRate(seg)
+        val utteranceId = "km_seg_${seg.index}_${System.nanoTime()}"
+        val latch = CountDownLatch(1)
+
+        return synchronized(androidTtsSynthLock) {
+            try {
+                if (targetFile.exists()) targetFile.delete()
+                tts.setPitch(pitch)
+                tts.setSpeechRate(rate)
+                val params = Bundle().apply {
+                    val vol = when (seg.volumeLevel) {
+                        "LOUD" -> 1.0f
+                        "SOFT" -> 0.78f
+                        else -> 0.95f
+                    }
+                    putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, vol)
+                }
+
+                ttsUtteranceLatches[utteranceId] = latch
+                ttsUtteranceResults[utteranceId] = false
+                val reqStatus = tts.synthesizeToFile(cleanText, params, targetFile, utteranceId)
+                if (reqStatus != TextToSpeech.SUCCESS) {
+                    ttsUtteranceLatches.remove(utteranceId)
+                    ttsUtteranceResults.remove(utteranceId)
+                    return@synchronized false
+                }
+
+                val finished = latch.await(22, TimeUnit.SECONDS)
+                ttsUtteranceLatches.remove(utteranceId)
+                val ok = ttsUtteranceResults.remove(utteranceId) == true
+                if (!finished || !ok || !targetFile.exists() || targetFile.length() <= 44L) {
+                    try { if (targetFile.exists()) targetFile.delete() } catch (_: Exception) {}
+                    false
+                } else {
+                    true
+                }
+            } catch (_: Exception) {
+                ttsUtteranceLatches.remove(utteranceId)
+                ttsUtteranceResults.remove(utteranceId)
+                try { if (targetFile.exists()) targetFile.delete() } catch (_: Exception) {}
+                false
+            }
+        }
+    }
+
+    private fun speakLiveWithAndroidTtsFallback(seg: DubSegment, statusLabel: String): Boolean {
+        val cleanText = seg.kh.replace(Regex("\\s+"), " ").trim()
+        if (cleanText.isEmpty()) return false
+        val tts = ensureAndroidTtsReady() ?: return false
+        val (pitch, rate) = resolveAndroidTtsPitchAndRate(seg)
+        return try {
+            synchronized(androidTtsSynthLock) {
+                tts.setPitch(pitch)
+                tts.setSpeechRate(rate)
+                val params = Bundle().apply {
+                    putFloat(TextToSpeech.Engine.KEY_PARAM_VOLUME, if (seg.volumeLevel == "LOUD") 1.0f else 0.95f)
+                }
+                val rc = tts.speak(cleanText, TextToSpeech.QUEUE_FLUSH, params, "live_${seg.index}_${System.nanoTime()}")
+                if (rc == TextToSpeech.SUCCESS) {
+                    safeStatus(statusLabel)
+                    true
+                } else {
+                    false
+                }
+            }
+        } catch (_: Exception) {
+            false
+        }
+    }
+
     private fun escapeXml(s: String): String = s
         .replace("&", "&amp;")
         .replace("<", "&lt;")
@@ -1727,39 +2314,62 @@ class MainActivity : AppCompatActivity() {
         .replace("\"", "&quot;")
         .replace("'", "&apos;")
 
-    private fun fetchEdgeNeuralTtsMp3(
-        text: String,
+    private fun ensureSignedProsody(value: String, fallback: String): String {
+        val v = value.trim()
+        if (v.isEmpty()) return fallback
+        return if (v.startsWith("+") || v.startsWith("-")) v else "+$v"
+    }
+
+    private data class EdgeAttemptResult(
+        val audioBytes: ByteArray,
+        val httpCode: Int = 0,
+        val serverDateHeader: String? = null,
+        val error: String = ""
+    )
+
+    private fun performEdgeTtsWebSocketOnce(
+        wsBaseUrl: String,
+        tokenParamName: String,
+        cleanText: String,
         voiceName: String,
-        prosody: EdgeProsody
-    ): ByteArray {
-        val cleanText = text.replace(Regex("\\s+"), " ").trim()
-        if (cleanText.isEmpty()) return ByteArray(0)
+        prosody: EdgeProsody,
+        gecToken: String
+    ): EdgeAttemptResult {
         return try {
+            val trustedClientToken = "6A5AA1D4EAFF4E9FB37E23D68491D6F4"
+            val chromiumMajor = "143"
+            val secMsGecVersion = "2-143.0.3650.75"
             val connId = UUID.randomUUID().toString().replace("-", "")
-            val gec = generateSecMsGec()
-            val wsUrl = "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1" +
-                "?TrustedClientToken=6A5AA1D4EAFF4E9FB37E23D68491D6F4" +
-                "&Sec-MS-GEC=$gec" +
-                "&Sec-MS-GEC-Version=1-130.0.2849.68" +
+            val wsUrl = "$wsBaseUrl?$tokenParamName=$trustedClientToken" +
+                "&Sec-MS-GEC=$gecToken" +
+                "&Sec-MS-GEC-Version=$secMsGecVersion" +
                 "&ConnectionId=$connId"
 
             val sdf = SimpleDateFormat("EEE MMM dd yyyy HH:mm:ss 'GMT+0000 (Coordinated Universal Time)'", Locale.US).apply {
                 timeZone = TimeZone.getTimeZone("UTC")
             }
             val timestamp = sdf.format(Date())
+            val rate = ensureSignedProsody(prosody.rate, "+0%")
+            val pitch = ensureSignedProsody(prosody.pitch, "+0%")
+            val volume = ensureSignedProsody(prosody.volume, "+0%")
             val ssml = "<speak version='1.0' xmlns='http://www.w3.org/2001/10/synthesis' xml:lang='km-KH'>" +
-                "<voice name='$voiceName'><prosody rate='${prosody.rate}' pitch='${prosody.pitch}' volume='${prosody.volume}'>${escapeXml(cleanText)}</prosody></voice></speak>"
+                "<voice name='$voiceName'><prosody rate='$rate' pitch='$pitch' volume='$volume'>${escapeXml(cleanText)}</prosody></voice></speak>"
 
             val audioOut = ByteArrayOutputStream()
             val latch = CountDownLatch(1)
             var errorReason = ""
+            var responseCode = 0
+            var responseDate: String? = null
 
             val request = Request.Builder()
                 .url(wsUrl)
                 .header("Pragma", "no-cache")
                 .header("Cache-Control", "no-cache")
                 .header("Origin", "chrome-extension://jdiccldimpdaibmpdkjnbmckianbfold")
-                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/130.0.0.0 Safari/537.36 Edg/130.0.0.0")
+                .header("User-Agent", "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromiumMajor.0.0.0 Safari/537.36 Edg/$chromiumMajor.0.0.0")
+                .header("Accept-Encoding", "gzip, deflate, br, zstd")
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .header("Cookie", "muid=${generateEdgeMuid()};")
                 .build()
 
             val ws = httpClient.newWebSocket(request, object : WebSocketListener() {
@@ -1788,20 +2398,37 @@ class MainActivity : AppCompatActivity() {
 
                 override fun onMessage(webSocket: WebSocket, bytes: ByteString) {
                     val raw = bytes.toByteArray()
-                    val marker = "Path:audio\r\n".toByteArray(Charsets.US_ASCII)
-                    val idx = indexOfBytes(raw, marker)
-                    if (idx >= 0) {
-                        val audioStart = idx + marker.size
-                        if (audioStart < raw.size) {
-                            synchronized(audioOut) {
-                                audioOut.write(raw, audioStart, raw.size - audioStart)
+                    var audioStart = -1
+                    if (raw.size >= 2) {
+                        val headerLen = ((raw[0].toInt() and 0xFF) shl 8) or (raw[1].toInt() and 0xFF)
+                        val bodyOffset = 2 + headerLen
+                        if (headerLen > 0 && bodyOffset <= raw.size) {
+                            val headerStr = String(raw, 2, headerLen, Charsets.US_ASCII)
+                            if (headerStr.contains("Path:audio")) {
+                                audioStart = bodyOffset
                             }
+                        }
+                    }
+                    if (audioStart < 0) {
+                        val marker = "Path:audio\r\n".toByteArray(Charsets.US_ASCII)
+                        val idx = indexOfBytes(raw, marker)
+                        if (idx >= 0) audioStart = idx + marker.size
+                    }
+                    if (audioStart in 0 until raw.size) {
+                        synchronized(audioOut) {
+                            audioOut.write(raw, audioStart, raw.size - audioStart)
                         }
                     }
                 }
 
                 override fun onFailure(webSocket: WebSocket, t: Throwable, response: Response?) {
-                    errorReason = t.message ?: "WebSocket failure"
+                    responseCode = response?.code ?: 0
+                    responseDate = response?.header("Date")
+                    errorReason = if (responseCode > 0) {
+                        "HTTP $responseCode: ${t.message ?: "handshake failed"}"
+                    } else {
+                        t.message ?: "WebSocket failure"
+                    }
                     latch.countDown()
                 }
 
@@ -1813,25 +2440,64 @@ class MainActivity : AppCompatActivity() {
                 }
             })
 
-            val completed = latch.await(25, TimeUnit.SECONDS)
+            val completed = latch.await(20, TimeUnit.SECONDS)
             try { ws.cancel() } catch (_: Exception) {}
             val bytes = audioOut.toByteArray()
-            if (!completed) {
-                safeStatus("⚠️ Edge TTS Timeout (25s)")
-                ByteArray(0)
-            } else if (errorReason.isNotEmpty()) {
-                safeStatus("⚠️ Edge TTS Error: $errorReason")
-                ByteArray(0)
-            } else if (bytes.size <= 128) {
-                safeStatus("⚠️ Edge TTS Error: Audio empty or too small (${bytes.size} bytes)")
-                ByteArray(0)
-            } else {
-                bytes
+            when {
+                !completed -> EdgeAttemptResult(ByteArray(0), responseCode, responseDate, "Timeout (20s)")
+                errorReason.isNotEmpty() -> EdgeAttemptResult(ByteArray(0), responseCode, responseDate, errorReason)
+                bytes.size <= 128 -> EdgeAttemptResult(ByteArray(0), responseCode, responseDate, "Audio too small (${bytes.size}B)")
+                else -> EdgeAttemptResult(bytes, responseCode, responseDate, "")
             }
         } catch (e: Exception) {
-            safeStatus("⚠️ Edge TTS Exception: ${e.message}")
-            ByteArray(0)
+            EdgeAttemptResult(ByteArray(0), error = e.message ?: "Exception")
         }
+    }
+
+    private fun fetchEdgeNeuralTtsMp3(
+        text: String,
+        voiceName: String,
+        prosody: EdgeProsody
+    ): ByteArray {
+        val cleanText = text.replace(Regex("\\s+"), " ").trim()
+        if (cleanText.isEmpty()) return ByteArray(0)
+
+        val endpoints = listOf(
+            "wss://speech.platform.bing.com/consumer/speech/synthesize/readaloud/edge/v1" to "TrustedClientToken",
+            "wss://api.msedgeservices.com/tts/cognitiveservices/websocket/v1" to "Ocp-Apim-Subscription-Key"
+        )
+
+        var lastError = ""
+        for ((url, tokenParam) in endpoints) {
+            val firstToken = generateSecMsGec()
+            val firstRes = performEdgeTtsWebSocketOnce(url, tokenParam, cleanText, voiceName, prosody, firstToken)
+            if (firstRes.audioBytes.isNotEmpty()) {
+                lastEdgeTtsError = ""
+                return firstRes.audioBytes
+            }
+            lastError = firstRes.error
+
+            // If server rejected with 403 and provided a Date header, adjust clock skew and retry if token window changes
+            if (firstRes.httpCode == 403 && !firstRes.serverDateHeader.isNullOrBlank()) {
+                val serverUnix = parseHttpDateToUnixSeconds(firstRes.serverDateHeader)
+                if (serverUnix != null) {
+                    val localUnix = (System.currentTimeMillis() / 1000.0) + edgeClockSkewSeconds
+                    edgeClockSkewSeconds += (serverUnix - localUnix)
+                    val adjustedToken = generateSecMsGec()
+                    if (adjustedToken != firstToken) {
+                        val retryRes = performEdgeTtsWebSocketOnce(url, tokenParam, cleanText, voiceName, prosody, adjustedToken)
+                        if (retryRes.audioBytes.isNotEmpty()) {
+                            lastEdgeTtsError = ""
+                            return retryRes.audioBytes
+                        }
+                        lastError = retryRes.error
+                    }
+                }
+            }
+        }
+
+        lastEdgeTtsError = lastError
+        return ByteArray(0)
     }
 
     private fun indexOfBytes(haystack: ByteArray, needle: ByteArray): Int {
@@ -1846,22 +2512,35 @@ class MainActivity : AppCompatActivity() {
 
     private fun ensureSegmentAudio(seg: DubSegment): File? {
         val (voiceName, prosody) = resolveSegmentVoiceAndProsody(seg)
+        val (ttsPitch, ttsRate) = resolveAndroidTtsPitchAndRate(seg)
         val voiceTag = "${voiceName}_${prosody.rate}_${prosody.pitch}_${prosody.volume}"
             .replace(Regex("[^a-zA-Z0-9_-]"), "")
-        val targetFile = File(cacheDir, "seg_${seg.index}_v${activeVoiceSlot}_${voiceTag}.mp3")
+        val ttsTag = "p${(ttsPitch * 100).toInt()}_r${(ttsRate * 100).toInt()}"
+        val edgeTargetFile = File(cacheDir, "seg_${seg.index}_v${activeVoiceSlot}_${voiceTag}_edge.mp3")
+        val ttsTargetFile = File(cacheDir, "seg_${seg.index}_v${activeVoiceSlot}_${ttsTag}_tts.wav")
 
         val existing = seg.audioFile
-        if (existing != null && existing.name == targetFile.name && existing.exists() && existing.length() > 128) {
+        if (existing != null && existing.exists() &&
+            ((existing.name == edgeTargetFile.name && existing.length() > 128) ||
+                (existing.name == ttsTargetFile.name && existing.length() > 44))
+        ) {
             return existing
         }
 
-        // Microsoft Edge Neural Khmer TTS (km-KH-PisethNeural / km-KH-SreymomNeural)
+        // Primary: Microsoft Edge Neural Khmer TTS (v2 Sec-MS-GEC)
         val mp3Bytes = fetchEdgeNeuralTtsMp3(seg.kh, voiceName, prosody)
         if (mp3Bytes.isNotEmpty()) {
-            FileOutputStream(targetFile).use { it.write(mp3Bytes) }
-            seg.audioFile = targetFile
-            return targetFile
+            FileOutputStream(edgeTargetFile).use { it.write(mp3Bytes) }
+            seg.audioFile = edgeTargetFile
+            return edgeTargetFile
         }
+
+        // Automatic Fallback #2: On-device Android TextToSpeech (Locale("km", "KH"))
+        if (synthesizeWithAndroidTtsWav(seg, ttsTargetFile)) {
+            seg.audioFile = ttsTargetFile
+            return ttsTargetFile
+        }
+
         return null
     }
 
@@ -1917,6 +2596,9 @@ class MainActivity : AppCompatActivity() {
         } catch (_: Exception) {}
         mediaPlayer = null
         try {
+            androidTts?.stop()
+        } catch (_: Exception) {}
+        try {
             val vol = if (isPreviewMode && previewVideoFile == null) 0.85f else 1.0f
             videoMediaPlayer?.setVolume(vol, vol)
         } catch (_: Exception) {}
@@ -1931,14 +2613,21 @@ class MainActivity : AppCompatActivity() {
             try {
                 val audioFile = ensureSegmentAudio(seg)
                 if (audioFile == null) {
-                    safeStatus("⚠️ មិនអាចបង្កើតសំឡេងឃ្លាទី ${seg.index} បានទេ (សូមពិនិត្យអ៊ីនធឺណិត)")
+                    val liveLabel = "▶ កំពុងចាក់ឃ្លាទី ${seg.index} ($charBadge • 📱 Phone TTS)"
+                    if (speakLiveWithAndroidTtsFallback(seg, liveLabel)) {
+                        return@Thread
+                    }
+                    val detail = if (lastEdgeTtsError.isNotBlank()) " — $lastEdgeTtsError" else ""
+                    safeStatus("⚠️ មិនអាចបង្កើតសំឡេងឃ្លាទី ${seg.index} បានទេ$detail")
                     return@Thread
                 }
+                val isPhoneTts = audioFile.name.endsWith("_tts.wav")
                 val (_, prosody) = resolveSegmentVoiceAndProsody(seg)
-                val label = if (activeVoiceSlot == 0 || seg.manualOverride) {
-                    "$charBadge • vol=${prosody.volume}"
-                } else {
-                    voiceProfiles[activeVoiceSlot]?.label ?: charBadge
+                val (ttsPitch, ttsRate) = resolveAndroidTtsPitchAndRate(seg)
+                val label = when {
+                    isPhoneTts -> "$charBadge • 📱 Phone TTS (${String.format(Locale.US, "p=%.2f r=%.2f", ttsPitch, ttsRate)})"
+                    activeVoiceSlot == 0 || seg.manualOverride -> "$charBadge • vol=${prosody.volume}"
+                    else -> voiceProfiles[activeVoiceSlot]?.label ?: charBadge
                 }
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
@@ -1976,15 +2665,24 @@ class MainActivity : AppCompatActivity() {
 
             Thread {
                 var readyCount = 0
+                var phoneTtsCount = 0
                 for (seg in segments) {
                     safeStatus("⏳ កំពុងបង្កើតសំឡេងខ្មែរ ${seg.index}/${segments.size}...")
-                    if (ensureSegmentAudio(seg) != null) readyCount++
+                    val af = ensureSegmentAudio(seg)
+                    if (af != null) {
+                        readyCount++
+                        if (af.name.endsWith("_tts.wav")) phoneTtsCount++
+                    }
                 }
                 runOnUiThread {
                     if (isFinishing || isDestroyed || !isPreviewMode) return@runOnUiThread
                     if (readyCount == 0) {
-                        tvStatus.text = "⚠️ មិនអាចបង្កើតសំឡេងខ្មែរបានទេ (សូមពិនិត្យអ៊ីនធឺណិត)"
+                        val hint = if (lastEdgeTtsError.isNotBlank()) " ($lastEdgeTtsError)" else " (សូមពិនិត្យអ៊ីនធឺណិត ឬដំឡើង Khmer TTS)"
+                        tvStatus.text = "⚠️ មិនអាចបង្កើតសំឡេងខ្មែរបានទេ$hint"
                         return@runOnUiThread
+                    }
+                    if (phoneTtsCount > 0) {
+                        tvStatus.text = "🎧 Preview រួចរាល់ ($readyCount/${segments.size} • 📱 Phone TTS: $phoneTtsCount)"
                     }
                     val vUri = originalVideoUri
                     if (vUri != null) {
@@ -2160,15 +2858,18 @@ class MainActivity : AppCompatActivity() {
                 val fullVoicePcm = ByteArray(voiceBufferSize)
                 val speechIntervals = mutableListOf<Pair<Int, Int>>()
                 var generatedCount = 0
+                var phoneTtsCount = 0
 
                 for (seg in segments) {
+                    if (seg.kh.isBlank()) continue
                     safeStatus("🎙️ កំពុងបង្កើត & បញ្ចូលសំឡេងឃ្លាទី ${seg.index}/${segments.size}...")
                     val (startSec, durSec) = parseTimeRangeSec(seg.time)
                     val audioFile = ensureSegmentAudio(seg)
                     if (audioFile == null || !audioFile.exists()) {
-                        safeStatus("⚠️ មិនអាចបង្កើតសំឡេងឃ្លាទី ${seg.index} បានទេ")
-                        return@Thread
+                        safeStatus("⚠️ មិនអាចបង្កើតសំឡេងឃ្លាទី ${seg.index} បានទេ — បន្តឃ្លាបន្ទាប់...")
+                        continue
                     }
+                    if (audioFile.name.endsWith("_tts.wav")) phoneTtsCount++
                     val decodedPcm = decodeAudioToMonoPcm(audioFile, 24000)
                     val speedPcm = timeStretchPcmNoPitch(decodedPcm, 24000, voiceSpeed)
                     val segPcm = fitDurationPcm(speedPcm, 24000, durSec)
@@ -2185,7 +2886,8 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 if (generatedCount == 0) {
-                    safeStatus("⚠️ មិនអាចបង្កើតសំឡេងឃ្លាណាមួយបានទេ")
+                    val hint = if (lastEdgeTtsError.isNotBlank()) " ($lastEdgeTtsError)" else ""
+                    safeStatus("⚠️ មិនអាចបង្កើតសំឡេងឃ្លាណាមួយបានទេ$hint")
                     return@Thread
                 }
 
@@ -2213,10 +2915,11 @@ class MainActivity : AppCompatActivity() {
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     previewVideoFile = outVideo
+                    val ttsNote = if (phoneTtsCount > 0) " • 📱 Phone TTS: $phoneTtsCount" else ""
                     tvStatus.text = if (generatedCount == segments.size) {
-                        "✅ រួចរាល់! រក្សាទុកនៅ ${outVideo.name}"
+                        "✅ រួចរាល់!$ttsNote រក្សាទុកនៅ ${outVideo.name}"
                     } else {
-                        "✅ រួចរាល់ ($generatedCount/${segments.size} ឃ្លាមានសំឡេង) — ${outVideo.name}"
+                        "✅ រួចរាល់ ($generatedCount/${segments.size} ឃ្លាមានសំឡេង$ttsNote) — ${outVideo.name}"
                     }
                 }
             } catch (e: Exception) {
@@ -2227,7 +2930,105 @@ class MainActivity : AppCompatActivity() {
 
     private fun addWavHeader(pcm: ByteArray, sampleRate: Int): ByteArray { val h = ByteArray(44); val total = pcm.size + 36; val byteRate = sampleRate * 2; h[0]=82;h[1]=73;h[2]=70;h[3]=70; h[4]=(total and 0xff).toByte();h[5]=(total shr 8 and 0xff).toByte();h[6]=(total shr 16 and 0xff).toByte();h[7]=(total shr 24 and 0xff).toByte(); h[8]=87;h[9]=65;h[10]=86;h[11]=69;h[12]=102;h[13]=109;h[14]=116;h[15]=32; h[16]=16;h[20]=1;h[22]=1; h[24]=(sampleRate and 0xff).toByte();h[25]=(sampleRate shr 8 and 0xff).toByte();h[26]=(sampleRate shr 16 and 0xff).toByte();h[27]=(sampleRate shr 24 and 0xff).toByte(); h[28]=(byteRate and 0xff).toByte();h[29]=(byteRate shr 8 and 0xff).toByte();h[30]=(byteRate shr 16 and 0xff).toByte();h[31]=(byteRate shr 24 and 0xff).toByte(); h[32]=2;h[34]=16;h[36]=100;h[37]=97;h[38]=116;h[39]=97; h[40]=(pcm.size and 0xff).toByte();h[41]=(pcm.size shr 8 and 0xff).toByte();h[42]=(pcm.size shr 16 and 0xff).toByte();h[43]=(pcm.size shr 24 and 0xff).toByte(); return h + pcm }
 
+    private fun resampleMonoShortPcm(mono: ShortArray, srcRate: Int, targetRate: Int): ByteArray {
+        val frameCount = mono.size
+        if (frameCount <= 0) return ByteArray(0)
+        if (srcRate <= 0 || srcRate == targetRate) {
+            val res = ByteArray(frameCount * 2)
+            ByteBuffer.wrap(res).order(ByteOrder.LITTLE_ENDIAN).asShortBuffer().put(mono)
+            return res
+        }
+        val outFrames = ((frameCount.toLong() * targetRate) / srcRate).toInt().coerceAtLeast(1)
+        val res = ByteArray(outFrames * 2)
+        val resBuf = ByteBuffer.wrap(res).order(ByteOrder.LITTLE_ENDIAN)
+        for (i in 0 until outFrames) {
+            val srcPos = i.toDouble() * srcRate / targetRate
+            val i0 = srcPos.toInt().coerceIn(0, frameCount - 1)
+            val i1 = (i0 + 1).coerceIn(0, frameCount - 1)
+            val frac = srcPos - i0
+            val sample = (mono[i0] * (1.0 - frac) + mono[i1] * frac).toInt().coerceIn(-32768, 32767).toShort()
+            resBuf.putShort(i * 2, sample)
+        }
+        return res
+    }
+
+    private fun decodeWavFileToMonoPcm(file: File, targetRate: Int): ByteArray? {
+        return try {
+            val bytes = file.readBytes()
+            if (bytes.size < 44) return null
+            if (bytes[0] != 'R'.code.toByte() || bytes[1] != 'I'.code.toByte() ||
+                bytes[2] != 'F'.code.toByte() || bytes[3] != 'F'.code.toByte() ||
+                bytes[8] != 'W'.code.toByte() || bytes[9] != 'A'.code.toByte() ||
+                bytes[10] != 'V'.code.toByte() || bytes[11] != 'E'.code.toByte()
+            ) {
+                return null
+            }
+
+            val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+            var audioFormat = 1
+            var channels = 1
+            var srcRate = targetRate
+            var bitsPerSample = 16
+            var dataOffset = -1
+            var dataSize = 0
+
+            var pos = 12
+            while (pos + 8 <= bytes.size) {
+                val chunkId = String(bytes, pos, 4, Charsets.US_ASCII)
+                val chunkSize = bb.getInt(pos + 4)
+                val chunkDataPos = pos + 8
+                if (chunkSize < 0 || chunkDataPos > bytes.size) break
+                when (chunkId) {
+                    "fmt " -> if (chunkSize >= 16 && chunkDataPos + 16 <= bytes.size) {
+                        audioFormat = bb.getShort(chunkDataPos).toInt() and 0xFFFF
+                        channels = (bb.getShort(chunkDataPos + 2).toInt() and 0xFFFF).coerceAtLeast(1)
+                        srcRate = bb.getInt(chunkDataPos + 4).coerceAtLeast(1)
+                        bitsPerSample = (bb.getShort(chunkDataPos + 14).toInt() and 0xFFFF).coerceAtLeast(8)
+                    }
+                    "data" -> {
+                        dataOffset = chunkDataPos
+                        dataSize = minOf(chunkSize, bytes.size - chunkDataPos)
+                        break
+                    }
+                }
+                pos = chunkDataPos + chunkSize + (chunkSize and 1)
+            }
+
+            if (dataOffset < 0 || dataSize <= 0) return null
+            if (audioFormat != 1 && audioFormat != 3) return null // PCM integer or float
+
+            val bytesPerSample = bitsPerSample / 8
+            val frameBytes = bytesPerSample * channels
+            if (frameBytes <= 0) return null
+            val frameCount = dataSize / frameBytes
+            if (frameCount <= 0) return ByteArray(0)
+
+            val mono = ShortArray(frameCount)
+            for (i in 0 until frameCount) {
+                var sum = 0
+                for (c in 0 until channels) {
+                    val sampleOffset = dataOffset + i * frameBytes + c * bytesPerSample
+                    val sampleVal = when {
+                        audioFormat == 3 && bitsPerSample == 32 ->
+                            (bb.getFloat(sampleOffset).coerceIn(-1f, 1f) * 32767f).toInt()
+                        bitsPerSample == 16 -> bb.getShort(sampleOffset).toInt()
+                        bitsPerSample == 8 -> ((bytes[sampleOffset].toInt() and 0xFF) - 128) shl 8
+                        else -> return null
+                    }
+                    sum += sampleVal
+                }
+                mono[i] = (sum / channels).coerceIn(-32768, 32767).toShort()
+            }
+            resampleMonoShortPcm(mono, srcRate, targetRate)
+        } catch (_: Exception) {
+            null
+        }
+    }
+
     private fun decodeAudioToMonoPcm(source: Any, targetRate: Int): ByteArray {
+        if (source is File && source.name.endsWith(".wav", ignoreCase = true)) {
+            decodeWavFileToMonoPcm(source, targetRate)?.let { return it }
+        }
         val ext = MediaExtractor()
         var dec: MediaCodec? = null
         try {
@@ -2564,6 +3365,12 @@ class MainActivity : AppCompatActivity() {
 
     override fun onDestroy() {
         stopPreviewSync()
+        try {
+            androidTts?.stop()
+            androidTts?.shutdown()
+        } catch (_: Exception) {}
+        androidTts = null
+        androidTtsReady = false
         super.onDestroy()
     }
 }
