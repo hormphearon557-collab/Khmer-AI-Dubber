@@ -220,6 +220,8 @@ class MainActivity : AppCompatActivity() {
     private var btnPasteKhmer: Button? = null
     private lateinit var tvVoiceSpeed: TextView
     private lateinit var seekVoiceSpeed: SeekBar
+    private var btnVoiceDuo: Button? = null
+    private var btnAudioMode: Button? = null
 
     private var originalVideoUri: Uri? = null
     private var previewVideoFile: File? = null
@@ -229,8 +231,15 @@ class MainActivity : AppCompatActivity() {
     private var videoMediaPlayer: MediaPlayer? = null
     private val previewHandler = Handler(Looper.getMainLooper())
     private var previewTicker: Runnable? = null
+    private var subtitleTicker: Runnable? = null
     private var lastTriggeredSegmentIdx = -1
+    private val previewVoiceQueue = mutableListOf<DubSegment>()
+    private val queuedPreviewSegmentIds = mutableSetOf<Int>()
     private var lastVideoPosMs = -1
+    private var activeSubtitleIndex = -1
+    private val segmentCards = mutableMapOf<Int, View>()
+    private var bgmPlayer: MediaPlayer? = null
+    private var audioMode = 0 // 0 = keep filtered background music, 1 = mute original audio
 
     // Android on-device TextToSpeech fallback (Locale("km", "KH"))
     private var androidTts: TextToSpeech? = null
@@ -246,8 +255,8 @@ class MainActivity : AppCompatActivity() {
     @Volatile private var lastEdgeTtsError = ""
     private val secureRandom = SecureRandom()
 
-    // 0 = Auto Smart Emotion (Default), 1 = Piseth (Male), 2 = Sreymom (Female)
-    private var activeVoiceSlot = 0
+    // 0 = Auto Smart Emotion, 1 = Piseth, 2 = Sreymom, 3 = Piseth + Sreymom
+    private var activeVoiceSlot = 3
     private var voiceSpeed = 1.0f
     private val prefs by lazy { getSharedPreferences("khmer_dub_prefs", MODE_PRIVATE) }
     private val httpClient by lazy {
@@ -283,6 +292,14 @@ class MainActivity : AppCompatActivity() {
             pitchFactor = 1.00f,
             speedFactor = 1.00f,
             toneStyle = "សំឡេងស្ត្រីខ្មែរធម្មជាតិ ស្រទន់ រួសរាយរាក់ទាក់ និងដូចមនុស្សពិត"
+        ),
+        3 to VoiceProfile(
+            slot = 3,
+            label = "👥 ពីរនាក់អូតូ (Piseth + Sreymom)",
+            prebuiltVoice = "AUTO",
+            pitchFactor = 1.00f,
+            speedFactor = 1.00f,
+            toneStyle = "បែងចែកប្រុស/ស្រីដោយ Median Pitch (Piseth + Sreymom)"
         )
     )
 
@@ -305,13 +322,16 @@ class MainActivity : AppCompatActivity() {
         // Add Copy Chinese / Paste Khmer bar directly below the character voice bar
         setupCopyPasteRow()
 
-        activeVoiceSlot = prefs.getInt("voice_mode_slot", 0).coerceIn(0, 2)
+        activeVoiceSlot = prefs.getInt("voice_mode_slot", 3).coerceIn(0, 3)
+        audioMode = prefs.getInt("audio_mode", 0).coerceIn(0, 1)
         voiceSpeed = prefs.getFloat("voice_speed", 1.0f).coerceIn(0.5f, 2.0f)
         seekVoiceSpeed.progress = ((voiceSpeed - 0.5f) / 0.05f).toInt().coerceIn(0, 30)
         tvVoiceSpeed.text = "ល្បឿនសំឡេង: ${formatSpeed(voiceSpeed)}"
         updateVoiceSelectorUi()
+        updateAudioModeUi()
 
         btnVoiceAuto?.setOnClickListener { selectVoiceProfile(0) }
+        btnVoiceDuo?.setOnClickListener { selectVoiceProfile(3) }
         btnVoiceAi.setOnClickListener { selectVoiceProfile(1) }
         btnVoiceHuman.setOnClickListener { selectVoiceProfile(2) }
 
@@ -329,6 +349,7 @@ class MainActivity : AppCompatActivity() {
                         }
                     } catch (_: Exception) {}
                 }
+
             }
             override fun onStartTrackingTouch(seekBar: SeekBar?) {}
             override fun onStopTrackingTouch(seekBar: SeekBar?) {
@@ -340,18 +361,32 @@ class MainActivity : AppCompatActivity() {
             videoMediaPlayer = mp
             try {
                 if (isPreviewMode && previewVideoFile == null) {
-                    mp.setVolume(0.85f, 0.85f)
+                    mp.setVolume(0f, 0f)
                 } else {
                     mp.setVolume(1f, 1f)
                 }
             } catch (_: Exception) {}
+            if (isPreviewMode && previewVideoFile == null && bgmPlayer != null) {
+                try {
+                    bgmPlayer?.seekTo(mp.currentPosition)
+                    bgmPlayer?.start()
+                } catch (_: Exception) {}
+            }
+            startSubtitleTracking()
         }
         videoView.setOnErrorListener { _, _, _ ->
             safeStatus("⚠️ មិនអាចចាក់វីដេអូនេះបានទេ")
             true
         }
         videoView.setOnClickListener {
-            try { if (videoView.isPlaying) videoView.pause() else videoView.start() } catch (_: Exception) {}
+            try {
+                if (videoView.isPlaying) {
+                    videoView.pause()
+                } else {
+                    videoView.start()
+                    startSubtitleTracking()
+                }
+            } catch (_: Exception) {}
         }
 
         findViewById<Button>(R.id.btnUpdate).setOnClickListener {
@@ -439,6 +474,22 @@ class MainActivity : AppCompatActivity() {
         }
         parent.addView(autoBtn, 0)
         btnVoiceAuto = autoBtn
+        val duoBtn = Button(this).apply {
+            text = "👥 ពីរនាក់អូតូ"
+            textSize = 10f
+            isAllCaps = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dpToPx(4), 0, dpToPx(4), 0)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.3f).apply {
+                marginEnd = margin4
+            }
+        }
+        parent.addView(duoBtn, 1)
+        btnVoiceDuo = duoBtn
 
         btnVoiceAi.apply {
             text = "👨 ប្រុស AI"
@@ -462,7 +513,7 @@ class MainActivity : AppCompatActivity() {
             minWidth = 0
             minimumWidth = 0
             setPadding(dpToPx(4), 0, dpToPx(4), 0)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.9f)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.8f)
         }
     }
 
@@ -517,18 +568,51 @@ class MainActivity : AppCompatActivity() {
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#E2E8F0"))
             backgroundTintList = ColorStateList.valueOf(Color.parseColor("#065F46"))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.0f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.75f).apply {
                 marginStart = dpToPx(4)
             }
             setOnClickListener { showPasteKhmerDialog() }
         }
 
+        val audioBtn = Button(this).apply {
+            textSize = 10f
+            isAllCaps = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dpToPx(3), 0, dpToPx(3), 0)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.25f).apply {
+                marginStart = dpToPx(4)
+            }
+            setOnClickListener {
+                audioMode = if (audioMode == 0) 1 else 0
+                prefs.edit().putInt("audio_mode", audioMode).apply()
+                previewVideoFile = null
+                updateAudioModeUi()
+                if (isPreviewMode && originalVideoUri != null) startKhmerPreview()
+            }
+        }
+        btnAudioMode = audioBtn
         copyPasteRow.addView(copyBtn)
         copyPasteRow.addView(pasteBtn)
+        copyPasteRow.addView(audioBtn)
         rootLayout.addView(copyPasteRow, insertIdx)
 
         btnCopyChinese = copyBtn
         btnPasteKhmer = pasteBtn
+        updateAudioModeUi()
+    }
+
+    private fun updateAudioModeUi() {
+        btnAudioMode?.apply {
+            text = if (audioMode == 0) "🎵 ទុកតែភ្លេង" else "🔇 បិទសំឡេងដើម"
+            backgroundTintList = ColorStateList.valueOf(
+                Color.parseColor(if (audioMode == 0) "#065F46" else "#7F1D1D")
+            )
+            setTextColor(Color.WHITE)
+        }
     }
 
     private fun readClipboardText(): String {
@@ -741,7 +825,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun selectVoiceProfile(slot: Int) {
-        val clamped = slot.coerceIn(0, 2)
+        val clamped = slot.coerceIn(0, 3)
         if (activeVoiceSlot != clamped) {
             activeVoiceSlot = clamped
             prefs.edit().putInt("voice_mode_slot", activeVoiceSlot).apply()
@@ -760,6 +844,7 @@ class MainActivity : AppCompatActivity() {
         val autoActive = activeVoiceSlot == 0
         val aiActive = activeVoiceSlot == 1
         val humanActive = activeVoiceSlot == 2
+        val duoActive = activeVoiceSlot == 3
 
         val activeBg = ColorStateList.valueOf(Color.parseColor("#6D28D9"))
         val inactiveBg = ColorStateList.valueOf(Color.parseColor("#161326"))
@@ -777,6 +862,10 @@ class MainActivity : AppCompatActivity() {
         btnVoiceHuman.apply {
             backgroundTintList = if (humanActive) activeBg else inactiveBg
             setTextColor(if (humanActive) activeTxt else inactiveTxt)
+        }
+        btnVoiceDuo?.apply {
+            backgroundTintList = if (duoActive) activeBg else inactiveBg
+            setTextColor(if (duoActive) activeTxt else inactiveTxt)
         }
     }
 
@@ -825,10 +914,12 @@ class MainActivity : AppCompatActivity() {
 
     private fun renderSegmentCards() {
         llSegments.removeAllViews()
+        segmentCards.clear()
         val inflater = LayoutInflater.from(this)
         val margin6 = dpToPx(6)
         for (seg in segments) {
             val card = inflater.inflate(R.layout.item_segment, llSegments, false)
+            card.setBackgroundColor(if (seg.index == activeSubtitleIndex) Color.parseColor("#312E81") else Color.parseColor("#161326"))
             card.findViewById<TextView>(R.id.tvIndex).text = seg.index.toString()
             card.findViewById<TextView>(R.id.tvTime).text = seg.time
             card.findViewById<TextView>(R.id.tvSrc).text = "SRC  ${seg.src}"
@@ -845,7 +936,7 @@ class MainActivity : AppCompatActivity() {
             }
             val detailText = listOf(pitchInfo, volInfo).filter { it.isNotEmpty() }.joinToString(" • ")
             when {
-                activeVoiceSlot != 0 && !seg.manualOverride -> {
+                activeVoiceSlot in 1..2 && !seg.manualOverride -> {
                     tvBadge.text = if (activeVoiceSlot == 1) "👨 ប្រុស (Fixed)" else "👩 ស្រី (Fixed)"
                     tvBadge.setTextColor(Color.parseColor("#94A3B8"))
                 }
@@ -930,7 +1021,38 @@ class MainActivity : AppCompatActivity() {
                     .setNegativeButton("បោះបង់", null).show()
             }
             llSegments.addView(card)
+            segmentCards[seg.index] = card
         }
+    }
+
+    private fun updateActiveSubtitle(positionMs: Int) {
+        val active = segments.firstOrNull { seg ->
+            val (startSec, durationSec) = parseTimeRangeSec(seg.time)
+            positionMs >= (startSec * 1000f).toInt() &&
+                positionMs <= ((startSec + durationSec) * 1000f).toInt()
+        }?.index ?: -1
+        if (active == activeSubtitleIndex) return
+
+        segmentCards[activeSubtitleIndex]?.setBackgroundColor(Color.parseColor("#161326"))
+        activeSubtitleIndex = active
+        val card = segmentCards[active] ?: return
+        card.setBackgroundColor(Color.parseColor("#312E81"))
+        val scrollView = llSegments.parent as? ScrollView ?: return
+        val centeredY = (card.top - (scrollView.height - card.height) / 2).coerceAtLeast(0)
+        scrollView.smoothScrollTo(0, centeredY)
+    }
+
+    private fun startSubtitleTracking() {
+        subtitleTicker?.let { previewHandler.removeCallbacks(it) }
+        val ticker = object : Runnable {
+            override fun run() {
+                if (isFinishing || isDestroyed) return
+                if (videoView.isPlaying) updateActiveSubtitle(videoView.currentPosition)
+                previewHandler.postDelayed(this, 120)
+            }
+        }
+        subtitleTicker = ticker
+        previewHandler.post(ticker)
     }
 
     private fun formatTimestampMs(ms: Long): String {
@@ -1340,14 +1462,14 @@ class MainActivity : AppCompatActivity() {
     }
 
     /**
-     * Normalized autocorrelation pitch estimator (F0 in 70Hz..400Hz).
+     * Normalized autocorrelation pitch estimator (F0 in 85Hz..300Hz).
      * Picks the first strong peak >= 90% of global maximum to reduce octave-halving errors,
      * then applies parabolic interpolation for sub-sample frequency precision.
      */
     private fun estimatePitchAutocorrelation(frame: FloatArray, sampleRate: Int): Float {
         val n = frame.size
-        val minLag = (sampleRate / 400).coerceAtLeast(2)
-        val maxLag = (sampleRate / 70).coerceAtMost(n - 2)
+        val minLag = (sampleRate / 300).coerceAtLeast(2)
+        val maxLag = (sampleRate / 85).coerceAtMost(n - 2)
         if (maxLag <= minLag) return 0f
 
         val ac = DoubleArray(maxLag + 1)
@@ -1403,7 +1525,7 @@ class MainActivity : AppCompatActivity() {
         }
         if (refinedLag <= 1.0) return 0f
         val pitchHz = (sampleRate / refinedLag).toFloat()
-        return if (pitchHz in 70f..400f) pitchHz else 0f
+        return if (pitchHz in 85f..300f) pitchHz else 0f
     }
 
     /**
@@ -1421,6 +1543,7 @@ class MainActivity : AppCompatActivity() {
         val allFrameCount = IntArray(count)
         val activeRmsSumSq = DoubleArray(count)
         val activeFrameCount = IntArray(count)
+        val noiseFloors = FloatArray(count) { 0.008f }
         val pitchBuckets = Array(count) { mutableListOf<Float>() }
         val sortedOrder = ocrItems.indices.sortedBy { ocrItems[it].startMs }
         val maxEndMs = ocrItems.maxOf { it.endMs } + 300L
@@ -1492,21 +1615,13 @@ class MainActivity : AppCompatActivity() {
                 mean /= frameSize
 
                 var sumSq = 0.0
-                var zcrCount = 0
-                var prev = 0f
                 for (i in 0 until frameSize) {
                     val v = (frameRing[i] - mean).toFloat()
                     workFrame[i] = v
                     sumSq += v * v
-                    if (i > 0 && ((prev >= 0f && v < 0f) || (prev < 0f && v >= 0f))) {
-                        zcrCount++
-                    }
-                    prev = v
                 }
                 val rmsSq = sumSq / frameSize
                 val rms = sqrt(rmsSq).toFloat()
-                val zcr = zcrCount.toFloat() / frameSize
-                val isActive = rms >= 0.015f
                 var computedPitch = -1f
 
                 k = activePtr
@@ -1517,14 +1632,17 @@ class MainActivity : AppCompatActivity() {
                     if (centerMs in seg.startMs..seg.endMs) {
                         allRmsSumSq[segIdx] += rmsSq
                         allFrameCount[segIdx]++
+                        if (rms < 0.03f && rms < noiseFloors[segIdx]) noiseFloors[segIdx] = rms
+                        val aboveNoiseFloor = rms >= maxOf(0.01f, noiseFloors[segIdx] * 1.8f)
+                        val isActive = aboveNoiseFloor
                         if (isActive) {
                             activeRmsSumSq[segIdx] += rmsSq
                             activeFrameCount[segIdx]++
-                            if (zcr <= 0.35f && pitchBuckets[segIdx].size < 120) {
+                            if (pitchBuckets[segIdx].size < 120) {
                                 if (computedPitch < 0f) {
                                     computedPitch = estimatePitchAutocorrelation(workFrame, targetRate)
                                 }
-                                if (computedPitch in 70f..400f) {
+                                if (computedPitch in 85f..300f) {
                                     pitchBuckets[segIdx].add(computedPitch)
                                 }
                             }
@@ -1664,12 +1782,12 @@ class MainActivity : AppCompatActivity() {
     private fun classifySegmentsSmartVoice(
         stats: List<SegmentAcousticStats>
     ): Pair<List<SmartVoiceResult>, String> {
-        val validPitches = stats.filter { it.voicedFrames >= 2 && it.medianPitchHz in 70f..400f }.map { it.medianPitchHz }
+        val validPitches = stats.filter { it.voicedFrames >= 2 && it.medianPitchHz in 85f..300f }.map { it.medianPitchHz }
         val validRms = stats.filter { it.rmsEnergy > 0.005f }.map { it.rmsEnergy }
         val avgRms = if (validRms.isNotEmpty()) validRms.average().toFloat() else 0f
 
-        val hasChildVoice = stats.any { it.voicedFrames >= 2 && it.medianPitchHz > 255f }
-        val hasElderVoice = stats.any { it.voicedFrames >= 2 && it.medianPitchHz in 70f..114.99f }
+        val hasChildVoice = activeVoiceSlot != 3 && stats.any { it.voicedFrames >= 2 && it.medianPitchHz > 255f }
+        val hasElderVoice = activeVoiceSlot != 3 && stats.any { it.voicedFrames >= 2 && it.medianPitchHz in 85f..114.99f }
         val useExtendedAgeVoices = hasChildVoice || hasElderVoice
 
         // Adaptive 2-cluster pitch boundary (1D k-means) for Male vs Female separation
@@ -1716,9 +1834,11 @@ class MainActivity : AppCompatActivity() {
             if (volumeLevel == "LOUD") loudCount++
             if (volumeLevel == "SOFT") softCount++
 
-            val baseChar = if (stat.voicedFrames >= 2 && stat.medianPitchHz in 70f..400f) {
+            val baseChar = if (stat.voicedFrames >= 2 && stat.medianPitchHz in 85f..300f) {
                 val p = stat.medianPitchHz
-                when {
+                if (activeVoiceSlot == 3) {
+                    if (p < 165f) CharacterType.MALE else CharacterType.FEMALE
+                } else when {
                     // Distinguish shouting adult woman from calm child, and roaring boss from calm elder
                     useExtendedAgeVoices && p > 255f && (volumeLevel != "LOUD" || p > 290f) -> CharacterType.CHILD
                     useExtendedAgeVoices && p < 115f && (volumeLevel != "LOUD" || p < 100f) -> CharacterType.ELDER
@@ -1902,7 +2022,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val tvInfo = TextView(this).apply {
-            text = "100% ឥតគិតថ្លៃ (No API Key)\n• ចាប់អក្សរចិន: Google ML Kit OCR (Offline)\n• វិភាគតួអង្គ & អារម្មណ៍: Pitch + RMS Energy (On-Device)\n• បកប្រែខ្មែរ: Google Translate Free / Copy-Paste AI\n• សំឡេងនិយាយ: Microsoft Edge Khmer Neural (v2) + Fallback Phone TTS (km-KH)"
+            text = "100% ឥតគិតថ្លៃ (No API Key)\n• ចាប់អក្សរចិន: Google ML Kit OCR (Offline)\n• វិភាគតួអង្គ & អារម្មណ៍: Autocorrelation Pitch + RMS Energy (On-Device)\n• បកប្រែខ្មែរ: Google Translate Free / Copy-Paste AI\n• សំឡេងនិយាយ: Microsoft Edge Khmer Neural (v2) + Fallback Phone TTS (km-KH)"
             textSize = 13f
             setPadding(0, 0, 0, 24)
         }
@@ -1934,10 +2054,17 @@ class MainActivity : AppCompatActivity() {
             textSize = 14f
             setPadding(8, 12, 8, 12)
         }
+        val rbDuo = RadioButton(this).apply {
+            id = 3
+            text = "👥 ពីរនាក់អូតូ (Piseth ប្រុស + Sreymom ស្រី) [Default]"
+            textSize = 14f
+            setPadding(8, 12, 8, 12)
+        }
         radioGroup.addView(rbAuto)
         radioGroup.addView(rbMale)
         radioGroup.addView(rbFemale)
-        radioGroup.check(activeVoiceSlot.coerceIn(0, 2))
+        radioGroup.addView(rbDuo)
+        radioGroup.check(activeVoiceSlot.coerceIn(0, 3))
 
         layout.addView(tvInfo)
         layout.addView(tvVoiceTitle)
@@ -1950,6 +2077,7 @@ class MainActivity : AppCompatActivity() {
                 val chosenSlot = when (radioGroup.checkedRadioButtonId) {
                     1 -> 1
                     2 -> 2
+                    3 -> 3
                     else -> 0
                 }
                 selectVoiceProfile(chosenSlot)
@@ -2108,7 +2236,7 @@ class MainActivity : AppCompatActivity() {
 
     private fun resolveSegmentVoiceAndProsody(seg: DubSegment): Pair<String, EdgeProsody> {
         val charType = CharacterType.fromCode(seg.character)
-        if (activeVoiceSlot == 0 || seg.manualOverride) {
+        if (activeVoiceSlot == 0 || activeVoiceSlot == 3 || seg.manualOverride) {
             val prosody = EdgeProsody(
                 rate = seg.prosodyRate.ifEmpty { formatSignedPct(charType.baseRatePct) },
                 pitch = seg.prosodyPitch.ifEmpty { formatSignedPct(charType.basePitchPct) },
@@ -2122,7 +2250,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun resolveAndroidTtsPitchAndRate(seg: DubSegment): Pair<Float, Float> {
-        val charType = if (activeVoiceSlot == 0 || seg.manualOverride) {
+        val charType = if (activeVoiceSlot == 0 || activeVoiceSlot == 3 || seg.manualOverride) {
             CharacterType.fromCode(seg.character)
         } else if (activeVoiceSlot == 1) {
             CharacterType.MALE
@@ -2547,9 +2675,6 @@ class MainActivity : AppCompatActivity() {
     private fun playAudioFile(file: File, statusOnStart: String, onDone: (() -> Unit)? = null) {
         try {
             mediaPlayer?.release()
-            if (isPreviewMode && previewVideoFile == null) {
-                try { videoMediaPlayer?.setVolume(0.20f, 0.20f) } catch (_: Exception) {}
-            }
             mediaPlayer = MediaPlayer().apply {
                 setAudioAttributes(
                     AudioAttributes.Builder()
@@ -2560,15 +2685,9 @@ class MainActivity : AppCompatActivity() {
                 setDataSource(file.absolutePath)
                 setVolume(1.0f, 1.0f)
                 setOnCompletionListener {
-                    if (isPreviewMode && previewVideoFile == null) {
-                        try { videoMediaPlayer?.setVolume(0.85f, 0.85f) } catch (_: Exception) {}
-                    }
                     onDone?.invoke()
                 }
                 setOnErrorListener { _, what, extra ->
-                    if (isPreviewMode && previewVideoFile == null) {
-                        try { videoMediaPlayer?.setVolume(0.85f, 0.85f) } catch (_: Exception) {}
-                    }
                     tvStatus.text = "⚠️ Error ចាក់សំឡេង ($what/$extra)"
                     true
                 }
@@ -2591,6 +2710,8 @@ class MainActivity : AppCompatActivity() {
         previewTicker = null
         lastTriggeredSegmentIdx = -1
         lastVideoPosMs = -1
+        previewVoiceQueue.clear()
+        queuedPreviewSegmentIds.clear()
         try {
             mediaPlayer?.release()
         } catch (_: Exception) {}
@@ -2599,13 +2720,18 @@ class MainActivity : AppCompatActivity() {
             androidTts?.stop()
         } catch (_: Exception) {}
         try {
-            val vol = if (isPreviewMode && previewVideoFile == null) 0.85f else 1.0f
-            videoMediaPlayer?.setVolume(vol, vol)
+            bgmPlayer?.release()
+        } catch (_: Exception) {}
+        bgmPlayer = null
+        try {
+            val volume = if (isPreviewMode && previewVideoFile == null) 0f else 1f
+            videoMediaPlayer?.setVolume(volume, volume)
         } catch (_: Exception) {}
     }
 
     private fun playSingleSegment(seg: DubSegment) {
         stopPreviewSync()
+        updateActiveSubtitle((parseTimeRangeSec(seg.time).first * 1000f).toInt())
         try { if (videoView.isPlaying) videoView.pause() } catch (_: Exception) {}
         val charBadge = CharacterType.fromCode(seg.character).badge
         tvStatus.text = "⏳ កំពុងបង្កើតសំឡេងឃ្លាទី ${seg.index} ($charBadge)..."
@@ -2626,7 +2752,7 @@ class MainActivity : AppCompatActivity() {
                 val (ttsPitch, ttsRate) = resolveAndroidTtsPitchAndRate(seg)
                 val label = when {
                     isPhoneTts -> "$charBadge • 📱 Phone TTS (${String.format(Locale.US, "p=%.2f r=%.2f", ttsPitch, ttsRate)})"
-                    activeVoiceSlot == 0 || seg.manualOverride -> "$charBadge • vol=${prosody.volume}"
+                    activeVoiceSlot == 0 || activeVoiceSlot == 3 || seg.manualOverride -> "$charBadge • vol=${prosody.volume}"
                     else -> voiceProfiles[activeVoiceSlot]?.label ?: charBadge
                 }
                 runOnUiThread {
@@ -2642,6 +2768,10 @@ class MainActivity : AppCompatActivity() {
     private fun startKhmerPreview() {
         try {
             stopPreviewSync()
+            try {
+                videoView.pause()
+                if (previewVideoFile == null) videoMediaPlayer?.setVolume(0f, 0f)
+            } catch (_: Exception) {}
             val exported = previewVideoFile
             if (exported != null && exported.exists()) {
                 isPreviewMode = true
@@ -2674,6 +2804,13 @@ class MainActivity : AppCompatActivity() {
                         if (af.name.endsWith("_tts.wav")) phoneTtsCount++
                     }
                 }
+                val vUri = originalVideoUri
+                val previewBgmFile = if (audioMode == 0 && vUri != null) {
+                    try { prepareBgmPreviewTrack(vUri) } catch (e: Exception) {
+                        safeStatus("⚠️ មិនអាចរៀបចំភ្លេង Background បានទេ: ${e.message}")
+                        null
+                    }
+                } else null
                 runOnUiThread {
                     if (isFinishing || isDestroyed || !isPreviewMode) return@runOnUiThread
                     if (readyCount == 0) {
@@ -2684,31 +2821,67 @@ class MainActivity : AppCompatActivity() {
                     if (phoneTtsCount > 0) {
                         tvStatus.text = "🎧 Preview រួចរាល់ ($readyCount/${segments.size} • 📱 Phone TTS: $phoneTtsCount)"
                     }
-                    val vUri = originalVideoUri
                     if (vUri != null) {
+                        if (audioMode == 0 && previewBgmFile != null) {
+                            try {
+                                bgmPlayer = MediaPlayer().apply {
+                                    setAudioAttributes(
+                                        AudioAttributes.Builder()
+                                            .setContentType(AudioAttributes.CONTENT_TYPE_MUSIC)
+                                            .setUsage(AudioAttributes.USAGE_MEDIA)
+                                            .build()
+                                    )
+                                    setDataSource(previewBgmFile.absolutePath)
+                                    prepare()
+                                }
+                            } catch (e: Exception) {
+                                safeStatus("⚠️ មិនអាចចាក់ភ្លេង Background បានទេ: ${e.message}")
+                                bgmPlayer = null
+                            }
+                        } else if (audioMode == 0) {
+                            safeStatus("⚠️ មិនអាចច្រោះសំឡេងដើមបានទេ; Preview នឹងមិនចាក់សំឡេងវីដេអូដើម")
+                        }
                         videoView.setVideoURI(vUri)
                         videoView.start()
+                        startSubtitleTracking()
                         val ticker = object : Runnable {
                             override fun run() {
                                 if (!isPreviewMode || isFinishing || isDestroyed) return
                                 try {
                                     if (videoView.isPlaying) {
                                         val posMs = videoView.currentPosition
-                                        if (posMs < lastVideoPosMs) {
+                                        updateActiveSubtitle(posMs)
+                                        syncPreviewBgm(posMs)
+                                        adjustPreviewVideoRate(posMs)
+                                        if (lastVideoPosMs < 0 || posMs < lastVideoPosMs || posMs - lastVideoPosMs > 1000) {
                                             lastTriggeredSegmentIdx = -1
+                                            previewVoiceQueue.clear()
+                                            queuedPreviewSegmentIds.clear()
+                                            val current = segments.firstOrNull { seg ->
+                                                val (startSec, durationSec) = parseTimeRangeSec(seg.time)
+                                                posMs in (startSec * 1000f).toInt()..((startSec + durationSec) * 1000f).toInt()
+                                            }
+                                            if (current != null) {
+                                                previewVoiceQueue.add(current)
+                                                queuedPreviewSegmentIds.add(current.index)
+                                            }
+                                        } else {
+                                            for (seg in segments) {
+                                                val startMs = (parseTimeRangeSec(seg.time).first * 1000f).toInt()
+                                                if (startMs > lastVideoPosMs && startMs <= posMs &&
+                                                    queuedPreviewSegmentIds.add(seg.index)
+                                                ) {
+                                                    previewVoiceQueue.add(seg)
+                                                }
+                                            }
                                         }
                                         lastVideoPosMs = posMs
-                                        for (seg in segments) {
-                                            val (startSec, durSec) = parseTimeRangeSec(seg.time)
-                                            val startMs = (startSec * 1000f).toInt()
-                                            val endMs = ((startSec + durSec) * 1000f).toInt()
-                                            if (posMs in startMs..endMs && seg.index != lastTriggeredSegmentIdx) {
-                                                val af = seg.audioFile
-                                                if (af != null && af.exists()) {
-                                                    lastTriggeredSegmentIdx = seg.index
-                                                    playAudioFile(af, "🎧 Preview (ខ្មែរ) — ឃ្លាទី ${seg.index}/${segments.size}")
-                                                }
-                                                break
+                                        if (mediaPlayer?.isPlaying != true && previewVoiceQueue.isNotEmpty()) {
+                                            val seg = previewVoiceQueue.removeAt(0)
+                                            val af = seg.audioFile
+                                            if (af != null && af.exists()) {
+                                                lastTriggeredSegmentIdx = seg.index
+                                                playAudioFile(af, "🎧 Preview (ខ្មែរ) — ឃ្លាទី ${seg.index}/${segments.size}")
                                             }
                                         }
                                     }
@@ -2733,7 +2906,9 @@ class MainActivity : AppCompatActivity() {
             if (isPreviewMode) tvStatus.text = "✅ ចាក់ Preview ខ្មែរចប់រួចរាល់"
             return
         }
+
         val seg = segments[idx]
+        updateActiveSubtitle((parseTimeRangeSec(seg.time).first * 1000f).toInt())
         val af = seg.audioFile
         if (af == null || !af.exists()) {
             playSegmentsSequentially(idx + 1)
@@ -2742,6 +2917,34 @@ class MainActivity : AppCompatActivity() {
         playAudioFile(af, "🎧 Preview (ខ្មែរ) — ឃ្លាទី ${seg.index}/${segments.size}") {
             playSegmentsSequentially(idx + 1)
         }
+    }
+
+    private fun syncPreviewBgm(positionMs: Int) {
+        if (!isPreviewMode || previewVideoFile != null) return
+        val player = bgmPlayer ?: return
+        try {
+            if (abs(player.currentPosition - positionMs) > 450) player.seekTo(positionMs)
+            if (videoView.isPlaying && !player.isPlaying) player.start()
+            if (!videoView.isPlaying && player.isPlaying) player.pause()
+        } catch (_: Exception) {}
+    }
+
+    private fun adjustPreviewVideoRate(positionMs: Int) {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.M || !isPreviewMode || previewVideoFile != null) return
+        val seg = segments.firstOrNull { candidate ->
+            val (startSec, durationSec) = parseTimeRangeSec(candidate.time)
+            positionMs >= (startSec * 1000f).toInt() &&
+                positionMs <= ((startSec + durationSec) * 1000f).toInt()
+        }
+        val rate = if (seg != null) {
+            val slotDuration = parseTimeRangeSec(seg.time).second.coerceAtLeast(0.1f)
+            val charsPerSecond = seg.kh.count { !it.isWhitespace() } / slotDuration
+            if (charsPerSecond > 6f) 0.90f else 1.0f
+        } else 1.0f
+        try {
+            val player = videoMediaPlayer ?: return
+            player.playbackParams = player.playbackParams.setSpeed(rate).setPitch(1f)
+        } catch (_: Exception) {}
     }
 
     /**
@@ -2818,7 +3021,7 @@ class MainActivity : AppCompatActivity() {
         sampleRate: Int,
         speechIntervals: List<Pair<Int, Int>>,
         duckGain: Float = 0.20f,
-        idleGain: Float = 0.85f
+        idleGain: Float = 0.30f
     ): ByteArray {
         val totalSamples = bgmPcm.size / 2
         if (totalSamples == 0) return bgmPcm
@@ -2846,21 +3049,87 @@ class MainActivity : AppCompatActivity() {
         return out
     }
 
+    private fun filterDialogueBandPcm(pcm: ByteArray, sampleRate: Int): ByteArray {
+        if (pcm.isEmpty()) return pcm
+        val frequencies = intArrayOf(300, 550, 900, 1400, 2100, 2800, 3400)
+        val q = 0.7
+        val input = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+        val samples = ShortArray(pcm.size / 2) { i -> input.getShort(i * 2) }
+        for (frequency in frequencies) {
+            val omega = 2.0 * PI * frequency.coerceAtMost(sampleRate / 2 - 1) / sampleRate
+            val cosine = cos(omega)
+            val alpha = kotlin.math.sin(omega) / (2.0 * q)
+            val a0 = 1.0 + alpha
+            val b0 = 1.0 / a0
+            val b1 = -2.0 * cosine / a0
+            val b2 = b0
+            val a1 = -2.0 * cosine / a0
+            val a2 = (1.0 - alpha) / a0
+            var x1 = 0.0
+            var x2 = 0.0
+            var y1 = 0.0
+            var y2 = 0.0
+            for (i in samples.indices) {
+                val x0 = samples[i].toDouble()
+                val y0 = b0 * x0 + b1 * x1 + b2 * x2 - a1 * y1 - a2 * y2
+                samples[i] = y0.toInt().coerceIn(-32768, 32767).toShort()
+                x2 = x1
+                x1 = x0
+                y2 = y1
+                y1 = y0
+            }
+        }
+        val filtered = ByteArray(samples.size * 2)
+        val out = ByteBuffer.wrap(filtered).order(ByteOrder.LITTLE_ENDIAN)
+        samples.forEachIndexed { index, sample -> out.putShort(index * 2, sample) }
+        return filtered
+    }
+
+    private fun speechIntervalsForSegments(sampleRate: Int): List<Pair<Int, Int>> =
+        segments.map { seg ->
+            val (startSec, durationSec) = parseTimeRangeSec(seg.time)
+            val start = (startSec * sampleRate).toInt().coerceAtLeast(0)
+            val end = ((startSec + durationSec) * sampleRate).toInt().coerceAtLeast(start)
+            start to end
+        }
+
+    private fun processBackgroundAudio(rawPcm: ByteArray, sampleRate: Int): ByteArray {
+        if (audioMode == 1) return ByteArray(rawPcm.size)
+        val filtered = filterDialogueBandPcm(rawPcm, sampleRate)
+        return applyAutoDuckingPcm(
+            filtered,
+            sampleRate,
+            speechIntervalsForSegments(sampleRate),
+            duckGain = 0.18f,
+            idleGain = 0.30f
+        )
+    }
+
+    private fun prepareBgmPreviewTrack(videoUri: Uri): File? {
+        val raw = decodeAudioToMonoPcm(videoUri, 24000, centerCancel = true)
+        if (raw.isEmpty()) return null
+        val processed = processBackgroundAudio(raw, 24000)
+        val out = File(cacheDir, "preview_bgm_${audioMode}.m4a")
+        encodePcmToAac(processed, 24000, out)
+        return out.takeIf { it.exists() && it.length() > 0L }
+    }
+
     private fun exportFullVideo(videoUri: Uri) {
         Thread {
             try {
-                val rawBgm = try { decodeAudioToMonoPcm(videoUri, 24000) } catch (_: Exception) { ByteArray(0) }
+                val rawBgm = try { decodeAudioToMonoPcm(videoUri, 24000, centerCancel = true) } catch (_: Exception) { ByteArray(0) }
                 val maxEndSec = segments.maxOfOrNull {
                     val (s, d) = parseTimeRangeSec(it.time)
                     s + d
                 } ?: 5f
                 val voiceBufferSize = maxOf(rawBgm.size, ((maxEndSec + 2f) * 24000f).toInt() * 2)
-                val fullVoicePcm = ByteArray(voiceBufferSize)
+                var fullVoicePcm = ByteArray(voiceBufferSize)
                 val speechIntervals = mutableListOf<Pair<Int, Int>>()
                 var generatedCount = 0
                 var phoneTtsCount = 0
+                var nextSpeechSample = 0
 
-                for (seg in segments) {
+                for (seg in segments.sortedBy { parseTimeRangeSec(it.time).first }) {
                     if (seg.kh.isBlank()) continue
                     safeStatus("🎙️ កំពុងបង្កើត & បញ្ចូលសំឡេងឃ្លាទី ${seg.index}/${segments.size}...")
                     val (startSec, durSec) = parseTimeRangeSec(seg.time)
@@ -2871,17 +3140,24 @@ class MainActivity : AppCompatActivity() {
                     }
                     if (audioFile.name.endsWith("_tts.wav")) phoneTtsCount++
                     val decodedPcm = decodeAudioToMonoPcm(audioFile, 24000)
-                    val speedPcm = timeStretchPcmNoPitch(decodedPcm, 24000, voiceSpeed)
-                    val segPcm = fitDurationPcm(speedPcm, 24000, durSec)
+                    val sourceDuration = decodedPcm.size / 2 / 24000f
+                    val characterRate = seg.kh.count { !it.isWhitespace() } / (5f * durSec.coerceAtLeast(0.1f))
+                    val durationRate = sourceDuration / durSec.coerceAtLeast(0.1f)
+                    val speechRate = maxOf(voiceSpeed, characterRate, durationRate).coerceIn(1.0f, 1.35f)
+                    val segPcm = timeStretchPcmNoPitch(decodedPcm, 24000, speechRate)
                     if (segPcm.isNotEmpty()) {
                         generatedCount++
-                        val startSample = (startSec * 24000f).toInt().coerceAtLeast(0)
-                        val startByte = (startSample * 2).coerceIn(0, fullVoicePcm.size)
-                        val copyLen = minOf(segPcm.size, fullVoicePcm.size - startByte)
-                        if (copyLen > 0) {
-                            System.arraycopy(segPcm, 0, fullVoicePcm, startByte, copyLen)
-                            speechIntervals.add(startSample to (startSample + copyLen / 2))
+                        val requestedStartSample = (startSec * 24000f).toInt().coerceAtLeast(0)
+                        val startSample = maxOf(requestedStartSample, nextSpeechSample)
+                        val startByte = startSample * 2
+                        val requiredBytes = startByte + segPcm.size
+                        if (requiredBytes > fullVoicePcm.size) {
+                            fullVoicePcm = fullVoicePcm.copyOf(requiredBytes)
                         }
+                        System.arraycopy(segPcm, 0, fullVoicePcm, startByte, segPcm.size)
+                        val endSample = startSample + segPcm.size / 2
+                        speechIntervals.add(startSample to endSample)
+                        nextSpeechSample = endSample
                     }
                 }
 
@@ -2892,7 +3168,17 @@ class MainActivity : AppCompatActivity() {
                 }
 
                 safeStatus("⏳ កំពុងផ្គុំសំឡេងខ្មែរ + ភ្លេងដើម (Auto-Ducking) ជា MP4...")
-                val duckedBgm = applyAutoDuckingPcm(rawBgm, 24000, speechIntervals, duckGain = 0.20f, idleGain = 0.85f)
+                val duckedBgm = if (audioMode == 1) {
+                    ByteArray(rawBgm.size)
+                } else {
+                    applyAutoDuckingPcm(
+                        filterDialogueBandPcm(rawBgm, 24000),
+                        24000,
+                        speechIntervals,
+                        duckGain = 0.18f,
+                        idleGain = 0.30f
+                    )
+                }
                 val mixedPcm = mixPcmAudio(duckedBgm, fullVoicePcm)
                 val tempAac = File(cacheDir, "full_dub.m4a")
                 encodePcmToAac(mixedPcm, 24000, tempAac)
@@ -2952,7 +3238,7 @@ class MainActivity : AppCompatActivity() {
         return res
     }
 
-    private fun decodeWavFileToMonoPcm(file: File, targetRate: Int): ByteArray? {
+    private fun decodeWavFileToMonoPcm(file: File, targetRate: Int, centerCancel: Boolean = false): ByteArray? {
         return try {
             val bytes = file.readBytes()
             if (bytes.size < 44) return null
@@ -3005,19 +3291,25 @@ class MainActivity : AppCompatActivity() {
 
             val mono = ShortArray(frameCount)
             for (i in 0 until frameCount) {
-                var sum = 0
-                for (c in 0 until channels) {
-                    val sampleOffset = dataOffset + i * frameBytes + c * bytesPerSample
+                val leftOffset = dataOffset + i * frameBytes
+                fun readSample(sampleOffset: Int): Int {
                     val sampleVal = when {
                         audioFormat == 3 && bitsPerSample == 32 ->
                             (bb.getFloat(sampleOffset).coerceIn(-1f, 1f) * 32767f).toInt()
                         bitsPerSample == 16 -> bb.getShort(sampleOffset).toInt()
                         bitsPerSample == 8 -> ((bytes[sampleOffset].toInt() and 0xFF) - 128) shl 8
-                        else -> return null
+                        else -> 0
                     }
-                    sum += sampleVal
+                    return sampleVal
                 }
-                mono[i] = (sum / channels).coerceIn(-32768, 32767).toShort()
+                val sample = if (centerCancel && channels >= 2) {
+                    (readSample(leftOffset) - readSample(leftOffset + bytesPerSample)) / 2
+                } else {
+                    var sum = 0
+                    for (c in 0 until channels) sum += readSample(leftOffset + c * bytesPerSample)
+                    sum / channels
+                }
+                mono[i] = sample.coerceIn(-32768, 32767).toShort()
             }
             resampleMonoShortPcm(mono, srcRate, targetRate)
         } catch (_: Exception) {
@@ -3025,9 +3317,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun decodeAudioToMonoPcm(source: Any, targetRate: Int): ByteArray {
+    private fun decodeAudioToMonoPcm(source: Any, targetRate: Int, centerCancel: Boolean = false): ByteArray {
         if (source is File && source.name.endsWith(".wav", ignoreCase = true)) {
-            decodeWavFileToMonoPcm(source, targetRate)?.let { return it }
+            decodeWavFileToMonoPcm(source, targetRate, centerCancel)?.let { return it }
         }
         val ext = MediaExtractor()
         var dec: MediaCodec? = null
@@ -3110,11 +3402,17 @@ class MainActivity : AppCompatActivity() {
             val inBuf = ByteBuffer.wrap(raw).order(ByteOrder.LITTLE_ENDIAN)
             val mono = ShortArray(frameCount)
             for (i in 0 until frameCount) {
-                var sum = 0
-                for (c in 0 until ch) {
-                    sum += inBuf.getShort((i * ch + c) * 2).toInt()
+                if (centerCancel && ch >= 2) {
+                    val left = inBuf.getShort(i * ch * 2).toInt()
+                    val right = inBuf.getShort((i * ch + 1) * 2).toInt()
+                    mono[i] = ((left - right) / 2).toShort()
+                } else {
+                    var sum = 0
+                    for (c in 0 until ch) {
+                        sum += inBuf.getShort((i * ch + c) * 2).toInt()
+                    }
+                    mono[i] = (sum / ch).toShort()
                 }
-                mono[i] = (sum / ch).toShort()
             }
 
             if (srcRate == targetRate) {
