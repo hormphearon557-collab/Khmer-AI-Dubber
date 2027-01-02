@@ -211,6 +211,7 @@ class MainActivity : AppCompatActivity() {
 
     private lateinit var videoView: VideoView
     private lateinit var tvStatus: TextView
+    private var tvSubtitleOverlay: TextView? = null
     private lateinit var llSegments: LinearLayout
     private lateinit var btnTabOriginal: Button
     private lateinit var btnTabPreview: Button
@@ -310,6 +311,7 @@ class MainActivity : AppCompatActivity() {
 
         videoView = findViewById(R.id.videoView)
         tvStatus = findViewById(R.id.tvStatus)
+        setupSubtitleOverlay()
         llSegments = findViewById(R.id.llSegments)
         btnTabOriginal = findViewById(R.id.btnTabOriginal)
         btnTabPreview = findViewById(R.id.btnTabPreview)
@@ -454,6 +456,34 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun dpToPx(dp: Int): Int = (dp * resources.displayMetrics.density).toInt()
+
+    private fun setupSubtitleOverlay() {
+        val container = videoView.parent as? FrameLayout ?: return
+        val overlay = TextView(this).apply {
+            gravity = Gravity.CENTER
+            textAlignment = View.TEXT_ALIGNMENT_CENTER
+            setTextColor(Color.WHITE)
+            textSize = 17f
+            maxLines = 3
+            ellipsize = TextUtils.TruncateAt.END
+            setPadding(dpToPx(12), dpToPx(6), dpToPx(12), dpToPx(6))
+            setBackgroundColor(Color.argb(200, 0, 0, 0))
+            visibility = View.GONE
+        }
+        container.addView(
+            overlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+                Gravity.BOTTOM or Gravity.CENTER_HORIZONTAL
+            ).apply {
+                leftMargin = dpToPx(8)
+                rightMargin = dpToPx(8)
+                bottomMargin = dpToPx(34)
+            }
+        )
+        tvSubtitleOverlay = overlay
+    }
 
     private fun setupVoiceModeRow() {
         val parent = btnVoiceAi.parent as? LinearLayout ?: return
@@ -1032,6 +1062,16 @@ class MainActivity : AppCompatActivity() {
             positionMs >= (startSec * 1000f).toInt() &&
                 positionMs <= ((startSec + durationSec) * 1000f).toInt()
         }?.index ?: -1
+        val activeSegment = segments.firstOrNull { it.index == active }
+        tvSubtitleOverlay?.apply {
+            val translatedText = activeSegment?.kh?.trim().orEmpty()
+            if (isPreviewMode && translatedText.isNotEmpty()) {
+                if (text.toString() != translatedText) text = translatedText
+                visibility = View.VISIBLE
+            } else {
+                visibility = View.GONE
+            }
+        }
         if (active == activeSubtitleIndex) return
 
         segmentCards[activeSubtitleIndex]?.setBackgroundColor(Color.parseColor("#161326"))
@@ -1088,18 +1128,52 @@ class MainActivity : AppCompatActivity() {
         return sb.toString()
     }
 
-    private fun isSimilarSubtitle(a: String, b: String): Boolean {
+    private fun subtitleSimilarity(a: String, b: String): Float {
         val na = normalizeSubtitleText(a)
         val nb = normalizeSubtitleText(b)
-        if (na.isEmpty() || nb.isEmpty()) return false
-        if (na == nb) return true
-        val minLen = minOf(na.length, nb.length)
-        if (minLen >= 2 && (na.contains(nb) || nb.contains(na))) return true
-        val setA = na.toSet()
-        val setB = nb.toSet()
-        val intersection = setA.count { it in setB }
-        val union = (setA.size + setB.size - intersection).coerceAtLeast(1)
-        return (intersection.toFloat() / union.toFloat()) >= 0.72f
+        if (na.isEmpty() || nb.isEmpty()) return 0f
+        val maxLength = maxOf(na.length, nb.length)
+        var previous = IntArray(nb.length + 1) { it }
+        for (i in na.indices) {
+            val current = IntArray(nb.length + 1)
+            current[0] = i + 1
+            for (j in nb.indices) {
+                val substitutionCost = if (na[i] == nb[j]) 0 else 1
+                current[j + 1] = minOf(
+                    previous[j + 1] + 1,
+                    current[j] + 1,
+                    previous[j] + substitutionCost
+                )
+            }
+            previous = current
+        }
+        return 1f - previous[nb.length].toFloat() / maxLength
+    }
+
+    private fun isSimilarSubtitle(a: String, b: String): Boolean =
+        subtitleSimilarity(a, b) > 0.70f
+
+    private fun deduplicateConsecutiveSubtitleCandidates(
+        candidates: List<OcrSegmentCandidate>
+    ): List<OcrSegmentCandidate> {
+        val deduplicated = mutableListOf<OcrSegmentCandidate>()
+        for (candidate in candidates.sortedBy { it.startMs }) {
+            val previous = deduplicated.lastOrNull()
+            if (previous != null &&
+                candidate.startMs <= previous.endMs + 2000L &&
+                subtitleSimilarity(previous.text, candidate.text) > 0.70f
+            ) {
+                previous.endMs = maxOf(previous.endMs, candidate.endMs)
+                if (normalizeSubtitleText(candidate.text).length >
+                    normalizeSubtitleText(previous.text).length
+                ) {
+                    previous.text = candidate.text
+                }
+            } else {
+                deduplicated.add(candidate.copy())
+            }
+        }
+        return deduplicated
     }
 
     private fun extractSubtitleText(visionText: Text): String {
@@ -1301,7 +1375,7 @@ class MainActivity : AppCompatActivity() {
                 cropBottomOnly = true,
                 stepMs = stepMs
             )
-            if (lowerPass.isNotEmpty()) {
+            val candidates = if (lowerPass.isNotEmpty()) {
                 lowerPass
             } else {
                 // Fallback: scan entire frame in case subtitles are placed near the top or center
@@ -1315,6 +1389,7 @@ class MainActivity : AppCompatActivity() {
                     stepMs = stepMs
                 )
             }
+            deduplicateConsecutiveSubtitleCandidates(candidates)
         } catch (e: Exception) {
             safeStatus("⚠️ ML Kit OCR Error: ${e.message}")
             emptyList()
