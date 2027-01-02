@@ -1204,7 +1204,8 @@ class MainActivity : AppCompatActivity() {
                     }
                     prev = v
                 }
-                val rms = sqrt(sumSq / frameSize).toFloat()
+                val rmsSq = sumSq / frameSize
+                val rms = sqrt(rmsSq).toFloat()
                 val zcr = zcrCount.toFloat() / frameSize
                 val isActive = rms >= 0.015f
                 var computedPitch = -1f
@@ -1215,10 +1216,10 @@ class MainActivity : AppCompatActivity() {
                     val seg = ocrItems[segIdx]
                     if (seg.startMs > centerMs) break
                     if (centerMs in seg.startMs..seg.endMs) {
-                        allRmsSumSq[segIdx] += rms * rms
+                        allRmsSumSq[segIdx] += rmsSq
                         allFrameCount[segIdx]++
                         if (isActive) {
-                            activeRmsSumSq[segIdx] += rms * rms
+                            activeRmsSumSq[segIdx] += rmsSq
                             activeFrameCount[segIdx]++
                             if (zcr <= 0.35f && pitchBuckets[segIdx].size < 120) {
                                 if (computedPitch < 0f) {
