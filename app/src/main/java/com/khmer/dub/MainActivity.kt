@@ -24,6 +24,7 @@ import android.text.TextUtils
 import android.util.Base64
 import android.view.Gravity
 import android.view.LayoutInflater
+import android.view.View
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
