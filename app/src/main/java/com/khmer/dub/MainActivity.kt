@@ -663,10 +663,15 @@ class MainActivity : AppCompatActivity() {
             return
         }
         val payload = buildString {
-            append("សូមបកប្រែអត្ថបទចិនខាងក្រោមទៅជាភាសាខ្មែរឱ្យបានធម្មជាតិ ដូចមនុស្សនិយាយក្នុងរឿង។ សូមរក្សាលេខរៀង (1., 2., 3....) ឱ្យត្រូវតាមឃ្លានីមួយៗ និងកុំបន្ថែមពាក្យពន្យល់៖\n\n")
+            append("សូមបកប្រែអត្ថបទចិនខាងក្រោមទៅជាភាសាខ្មែរឱ្យបានធម្មជាតិ ដូចមនុស្សនិយាយក្នុងរឿង។ សូមរក្សាលេខរៀង និងស្លាក [ប្រុស]/[ស្រី] នៅដដែលនៅដើមឃ្លានីមួយៗ (ឧ. 1. [ស្រី] អត្ថបទខ្មែរ) កុំលុប កុំបកប្រែ ឬប្តូរស្លាក ព្រោះស្លាកនេះសម្គាល់អ្នកនិយាយ និងសព្វនាម។ កុំបន្ថែមពាក្យពន្យល់៖\n\n")
             for (seg in segments) {
                 val srcClean = seg.src.replace("\n", " ").trim()
-                append("${seg.index}. $srcClean\n")
+                val speakerTag = if (CharacterType.fromCode(seg.character).voiceName == CharacterType.MALE.voiceName) {
+                    "[ប្រុស]"
+                } else {
+                    "[ស្រី]"
+                }
+                append("${seg.index}. $speakerTag $srcClean\n")
             }
         }.trimEnd()
 
@@ -748,6 +753,17 @@ class MainActivity : AppCompatActivity() {
         return lineMap
     }
 
+    private fun extractPastedSpeakerTag(text: String): Pair<String, CharacterType?> {
+        val tagMatch = Regex("^\\s*(?:\\*\\*)?\\[\\s*(ប្រុស|ស្រី)\\s*\\](?:\\*\\*)?\\s*").find(text)
+            ?: return text.trim() to null
+        val character = when (tagMatch.groupValues[1]) {
+            "ប្រុស" -> CharacterType.MALE
+            "ស្រី" -> CharacterType.FEMALE
+            else -> null
+        }
+        return text.removeRange(tagMatch.range).trim() to character
+    }
+
     private fun applyPastedKhmerText(rawText: String): Int {
         if (segments.isEmpty()) return 0
         val validIndices = segments.map { it.index }.toSet()
@@ -756,9 +772,17 @@ class MainActivity : AppCompatActivity() {
 
         var updatedCount = 0
         for (seg in segments) {
-            val newKh = parsed[seg.index]?.trim().orEmpty()
+            val (newKh, pastedCharacter) = extractPastedSpeakerTag(parsed[seg.index].orEmpty())
             if (newKh.isNotEmpty()) {
                 seg.kh = newKh
+                pastedCharacter?.let { character ->
+                    seg.character = character.code
+                    seg.manualOverride = true
+                    seg.acting = "និយាយធម្មជាតិ"
+                    seg.prosodyRate = formatSignedPct(character.baseRatePct)
+                    seg.prosodyPitch = formatSignedPct(character.basePitchPct)
+                    seg.prosodyVolume = formatSignedPct(character.baseVolumePct)
+                }
                 seg.audioFile = null // Force regenerating audio for updated Khmer text
                 updatedCount++
             }
@@ -768,7 +792,7 @@ class MainActivity : AppCompatActivity() {
             stopPreviewSync()
             previewVideoFile = null
             renderSegmentCards()
-            val msg = "✅ បានជំនួសអក្សរខ្មែរ $updatedCount/${segments.size} ឃ្លា (Timestamp & តួអង្គនៅដដែល)"
+            val msg = "✅ បានជំនួសអក្សរខ្មែរ $updatedCount/${segments.size} ឃ្លា (Timestamp នៅដដែល; ស្លាកភេទកំណត់តួអង្គ)"
             tvStatus.text = msg
             Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
         }
@@ -788,7 +812,7 @@ class MainActivity : AppCompatActivity() {
         }
 
         val tvHint = TextView(this).apply {
-            text = "ទម្រង់៖ 1. អត្ថបទខ្មែរ  2. ... ឬតាមបន្ទាត់នីមួយៗ\n(រក្សាទុក Timestamp និងតួអង្គ ប្រុស/ស្រី ដដែល)"
+            text = "ទម្រង់៖ 1. [ស្រី] អត្ថបទខ្មែរ  2. ... ឬតាមបន្ទាត់នីមួយៗ\n(ស្លាក [ប្រុស]/[ស្រី] នឹងលាក់ពីអក្សរលើវីដេអូ ហើយកំណត់សំឡេង TTS)"
             textSize = 12f
             setPadding(0, 0, 0, dpToPx(8))
         }
