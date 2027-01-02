@@ -549,25 +549,7 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun setupCopyPasteRow() {
-        val voiceRow = btnVoiceAi.parent as? LinearLayout ?: return
-        val rootLayout = voiceRow.parent as? LinearLayout ?: return
-        val insertIdx = rootLayout.indexOfChild(voiceRow) + 1
-
-        // Tighten gap between the voice row and Copy/Paste row
-        (voiceRow.layoutParams as? LinearLayout.LayoutParams)?.let { lp ->
-            lp.bottomMargin = dpToPx(4)
-            voiceRow.layoutParams = lp
-        }
-
-        val copyPasteRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                dpToPx(36)
-            ).apply {
-                bottomMargin = dpToPx(6)
-            }
-        }
+        val copyPasteRow = findViewById<LinearLayout>(R.id.llCopyPasteActions)
 
         val copyBtn = Button(this).apply {
             text = "📋 Copy ចិន"
@@ -581,10 +563,32 @@ class MainActivity : AppCompatActivity() {
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#E2E8F0"))
             backgroundTintList = ColorStateList.valueOf(Color.parseColor("#1E3A5F"))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.0f).apply {
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.9f).apply {
                 marginEnd = dpToPx(4)
             }
             setOnClickListener { copyChineseSubtitlesToClipboard() }
+        }
+
+        val geminiBtn = Button(this).apply {
+            text = "✨ Gemini"
+            contentDescription = "✨ បកប្រែ Gemini"
+            textSize = 10f
+            isAllCaps = false
+            maxLines = 1
+            ellipsize = TextUtils.TruncateAt.END
+            minWidth = 0
+            minimumWidth = 0
+            setPadding(dpToPx(4), 0, dpToPx(4), 0)
+            typeface = android.graphics.Typeface.DEFAULT_BOLD
+            setTextColor(Color.WHITE)
+            backgroundTintList = ColorStateList.valueOf(Color.parseColor("#4F46E5"))
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.95f).apply {
+                marginStart = dpToPx(2)
+                marginEnd = dpToPx(2)
+            }
+            setOnClickListener {
+                if (copyChineseSubtitlesToClipboard()) openGemini()
+            }
         }
 
         val pasteBtn = Button(this).apply {
@@ -599,8 +603,9 @@ class MainActivity : AppCompatActivity() {
             typeface = android.graphics.Typeface.DEFAULT_BOLD
             setTextColor(Color.parseColor("#E2E8F0"))
             backgroundTintList = ColorStateList.valueOf(Color.parseColor("#065F46"))
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.75f).apply {
-                marginStart = dpToPx(4)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 0.9f).apply {
+                marginStart = dpToPx(2)
+                marginEnd = dpToPx(2)
             }
             setOnClickListener { showPasteKhmerDialog() }
         }
@@ -614,8 +619,8 @@ class MainActivity : AppCompatActivity() {
             minimumWidth = 0
             setPadding(dpToPx(3), 0, dpToPx(3), 0)
             typeface = android.graphics.Typeface.DEFAULT_BOLD
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.25f).apply {
-                marginStart = dpToPx(4)
+            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.MATCH_PARENT, 1.0f).apply {
+                marginStart = dpToPx(2)
             }
             setOnClickListener {
                 audioMode = if (audioMode == 0) 1 else 0
@@ -627,9 +632,9 @@ class MainActivity : AppCompatActivity() {
         }
         btnAudioMode = audioBtn
         copyPasteRow.addView(copyBtn)
+        copyPasteRow.addView(geminiBtn)
         copyPasteRow.addView(pasteBtn)
         copyPasteRow.addView(audioBtn)
-        rootLayout.addView(copyPasteRow, insertIdx)
 
         btnCopyChinese = copyBtn
         btnPasteKhmer = pasteBtn
@@ -657,13 +662,9 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun copyChineseSubtitlesToClipboard() {
-        if (segments.isEmpty()) {
-            Toast.makeText(this, "មិនទាន់មានឃ្លាអក្សរចិនទេ! សូមចុច '✨ បកប្រែ' សិន", Toast.LENGTH_SHORT).show()
-            return
-        }
-        val payload = buildString {
-            append("សូមបកប្រែអត្ថបទចិនខាងក្រោមទៅជាភាសាខ្មែរឱ្យបានធម្មជាតិ ដូចមនុស្សនិយាយក្នុងរឿង។ សូមរក្សាលេខរៀង និងស្លាក [ប្រុស]/[ស្រី] នៅដដែលនៅដើមឃ្លានីមួយៗ (ឧ. 1. [ស្រី] អត្ថបទខ្មែរ) កុំលុប កុំបកប្រែ ឬប្តូរស្លាក ព្រោះស្លាកនេះសម្គាល់អ្នកនិយាយ និងសព្វនាម។ កុំបន្ថែមពាក្យពន្យល់៖\n\n")
+    private fun buildChineseTranslationPrompt(): String {
+        return buildString {
+            append("សូមបកប្រែអត្ថបទចិនខាងក្រោមទៅជាភាសាខ្មែរនិយាយធម្មតា ឱ្យខ្លីល្មមនិយាយទាន់មាត់ និងសមនឹងសន្ទនាក្នុងរឿង។ សូមរក្សាលេខរៀង និងស្លាក [ប្រុស]/[ស្រី] ដដែលនៅដើមឃ្លានីមួយៗ (ឧ. 1. [ស្រី] អត្ថបទខ្មែរ) ដើម្បីរក្សាអ្នកនិយាយ និងសព្វនាមឱ្យត្រឹមត្រូវ។ កុំបកប្រែ ឬលុបស្លាក កុំបន្ថែមពាក្យពន្យល់ និងឆ្លើយតែបញ្ជីឃ្លាបកប្រែ៖\n\n")
             for (seg in segments) {
                 val srcClean = seg.src.replace("\n", " ").trim()
                 val speakerTag = if (CharacterType.fromCode(seg.character).voiceName == CharacterType.MALE.voiceName) {
@@ -674,15 +675,39 @@ class MainActivity : AppCompatActivity() {
                 append("${seg.index}. $speakerTag $srcClean\n")
             }
         }.trimEnd()
+    }
+
+    private fun copyChineseSubtitlesToClipboard(): Boolean {
+        if (segments.isEmpty()) {
+            Toast.makeText(this, "មិនទាន់មានឃ្លាអក្សរចិនទេ! សូមចុច '✨ បកប្រែ' សិន", Toast.LENGTH_SHORT).show()
+            return false
+        }
 
         try {
             val clipboard = getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-            clipboard.setPrimaryClip(ClipData.newPlainText("KhmerDub Chinese SRC", payload))
+            clipboard.setPrimaryClip(ClipData.newPlainText("KhmerDub Chinese SRC", buildChineseTranslationPrompt()))
             val msg = "📋 បាន Copy អក្សរចិន ${segments.size} ឃ្លា! យកទៅ Paste ឱ្យ AI បកប្រែបានភ្លាម"
             tvStatus.text = msg
             Toast.makeText(this, msg, Toast.LENGTH_SHORT).show()
+            return true
         } catch (e: Exception) {
             safeStatus("⚠️ មិនអាច Copy បានទេ: ${e.message}")
+            return false
+        }
+    }
+
+    private fun openGemini() {
+        val geminiIntent = Intent(Intent.ACTION_MAIN)
+            .addCategory(Intent.CATEGORY_LAUNCHER)
+            .setPackage("com.google.android.apps.bard")
+        try {
+            startActivity(geminiIntent)
+        } catch (_: Exception) {
+            try {
+                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse("https://gemini.google.com")))
+            } catch (e: Exception) {
+                safeStatus("⚠️ មិនអាចបើក Gemini ឬ Browser បានទេ: ${e.message}")
+            }
         }
     }
 
@@ -795,8 +820,39 @@ class MainActivity : AppCompatActivity() {
             val msg = "✅ បានជំនួសអក្សរខ្មែរ $updatedCount/${segments.size} ឃ្លា (Timestamp នៅដដែល; ស្លាកភេទកំណត់តួអង្គ)"
             tvStatus.text = msg
             Toast.makeText(this, msg, Toast.LENGTH_LONG).show()
+            preCachePastedSpeech()
         }
         return updatedCount
+    }
+
+    private fun preCachePastedSpeech() {
+        val segmentsToCache = segments.filter { it.kh.isNotBlank() }.toList()
+        Thread {
+            var cachedCount = 0
+            for (seg in segmentsToCache) {
+                safeStatus("🔊 កំពុងរៀបចំសំឡេង Offline ${seg.index}/${segmentsToCache.size}...")
+                val target = offlineTtsCacheFile(seg)
+                if (synthesizeWithAndroidTtsWav(seg, target) && trimWavSilenceInPlace(target)) {
+                    seg.audioFile = target
+                    cachedCount++
+                } else {
+                    try { target.delete() } catch (_: Exception) {}
+                }
+            }
+            safeStatus(
+                if (cachedCount == segmentsToCache.size) {
+                    "✅ សំឡេង Offline ត្រៀមរួចរាល់ $cachedCount/${segmentsToCache.size} ឃ្លា"
+                } else {
+                    "⚠️ សំឡេង Offline ត្រៀមបាន $cachedCount/${segmentsToCache.size} ឃ្លា; ពិនិត្យ Khmer TTS លើឧបករណ៍"
+                }
+            )
+        }.start()
+    }
+
+    private fun offlineTtsCacheFile(seg: DubSegment): File {
+        val (pitch, rate) = resolveAndroidTtsPitchAndRate(seg)
+        val ttsTag = "p${(pitch * 100).toInt()}_r${(rate * 100).toInt()}"
+        return File(cacheDir, "seg_${seg.index}_v${activeVoiceSlot}_${ttsTag}_tts.wav")
     }
 
     private fun showPasteKhmerDialog() {
@@ -2368,7 +2424,10 @@ class MainActivity : AppCompatActivity() {
                 rate *= 0.94f
             }
         }
-        return pitch.coerceIn(0.5f, 2.0f) to rate.coerceIn(0.5f, 2.0f)
+        val durationSec = parseTimeRangeSec(seg.time).second.coerceAtLeast(0.1f)
+        val textLength = seg.kh.count { !it.isWhitespace() }
+        val fittedRate = maxOf(1.0f, rate, textLength / (5f * durationSec)).coerceIn(1.0f, 1.35f)
+        return pitch.coerceIn(0.5f, 2.0f) to fittedRate
     }
 
     private fun ensureAndroidTtsReady(): TextToSpeech? {
@@ -3315,6 +3374,49 @@ class MainActivity : AppCompatActivity() {
     }
 
     private fun addWavHeader(pcm: ByteArray, sampleRate: Int): ByteArray { val h = ByteArray(44); val total = pcm.size + 36; val byteRate = sampleRate * 2; h[0]=82;h[1]=73;h[2]=70;h[3]=70; h[4]=(total and 0xff).toByte();h[5]=(total shr 8 and 0xff).toByte();h[6]=(total shr 16 and 0xff).toByte();h[7]=(total shr 24 and 0xff).toByte(); h[8]=87;h[9]=65;h[10]=86;h[11]=69;h[12]=102;h[13]=109;h[14]=116;h[15]=32; h[16]=16;h[20]=1;h[22]=1; h[24]=(sampleRate and 0xff).toByte();h[25]=(sampleRate shr 8 and 0xff).toByte();h[26]=(sampleRate shr 16 and 0xff).toByte();h[27]=(sampleRate shr 24 and 0xff).toByte(); h[28]=(byteRate and 0xff).toByte();h[29]=(byteRate shr 8 and 0xff).toByte();h[30]=(byteRate shr 16 and 0xff).toByte();h[31]=(byteRate shr 24 and 0xff).toByte(); h[32]=2;h[34]=16;h[36]=100;h[37]=97;h[38]=116;h[39]=97; h[40]=(pcm.size and 0xff).toByte();h[41]=(pcm.size shr 8 and 0xff).toByte();h[42]=(pcm.size shr 16 and 0xff).toByte();h[43]=(pcm.size shr 24 and 0xff).toByte(); return h + pcm }
+
+    private fun trimWavSilenceInPlace(file: File): Boolean {
+        return try {
+            val sampleRate = 24000
+            val pcm = decodeAudioToMonoPcm(file, sampleRate)
+            if (pcm.size < sampleRate / 5 * 2) return false
+            val samples = ShortArray(pcm.size / 2)
+            val input = ByteBuffer.wrap(pcm).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in samples.indices) samples[i] = input.getShort(i * 2)
+
+            val windowSize = sampleRate / 100
+            val windowRms = FloatArray((samples.size + windowSize - 1) / windowSize)
+            for (window in windowRms.indices) {
+                val start = window * windowSize
+                val end = minOf(start + windowSize, samples.size)
+                var sumSquares = 0.0
+                for (i in start until end) {
+                    val value = samples[i].toDouble()
+                    sumSquares += value * value
+                }
+                windowRms[window] = sqrt(sumSquares / (end - start)).toFloat()
+            }
+            val peakRms = windowRms.maxOrNull() ?: return false
+            val threshold = maxOf(180f, peakRms * 0.04f)
+            val firstVoiceWindow = windowRms.indexOfFirst { it >= threshold }
+            val lastVoiceWindow = windowRms.indexOfLast { it >= threshold }
+            if (firstVoiceWindow < 0 || lastVoiceWindow < firstVoiceWindow) return false
+
+            val paddingSamples = sampleRate / 12
+            val firstSample = (firstVoiceWindow * windowSize - paddingSamples).coerceAtLeast(0)
+            val lastSampleExclusive = minOf(
+                samples.size,
+                (lastVoiceWindow + 1) * windowSize + paddingSamples
+            )
+            val trimmed = ByteArray((lastSampleExclusive - firstSample) * 2)
+            val output = ByteBuffer.wrap(trimmed).order(ByteOrder.LITTLE_ENDIAN)
+            for (i in firstSample until lastSampleExclusive) output.putShort(samples[i])
+            file.writeBytes(addWavHeader(trimmed, sampleRate))
+            true
+        } catch (_: Exception) {
+            false
+        }
+    }
 
     private fun resampleMonoShortPcm(mono: ShortArray, srcRate: Int, targetRate: Int): ByteArray {
         val frameCount = mono.size
