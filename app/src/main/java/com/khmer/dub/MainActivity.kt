@@ -3,6 +3,7 @@ package com.khmer.dub
 import android.app.Activity
 import android.app.AlertDialog
 import android.content.Intent
+import android.graphics.Bitmap
 import android.graphics.Color
 import android.media.*
 import android.net.Uri
@@ -17,6 +18,10 @@ import android.view.LayoutInflater
 import android.widget.*
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.content.FileProvider
+import com.google.mlkit.vision.common.InputImage
+import com.google.mlkit.vision.text.Text
+import com.google.mlkit.vision.text.TextRecognition
+import com.google.mlkit.vision.text.chinese.ChineseTextRecognizerOptions
 import okhttp3.OkHttpClient
 import okhttp3.Request
 import okhttp3.Response
@@ -63,29 +68,13 @@ data class VoiceProfile(
     val toneStyle: String
 )
 
-data class GeminiApiResult(
-    val isSuccess: Boolean,
-    val code: Int,
-    val body: String,
-    val modelUsed: String
+data class OcrSegmentCandidate(
+    val startMs: Long,
+    var endMs: Long,
+    var text: String
 )
 
 class MainActivity : AppCompatActivity() {
-
-    companion object {
-        private const val PREF_GEMINI_MODEL = "gemini_model"
-        private const val PREF_GEMINI_API_KEY = "gemini_api_key"
-        private const val DEFAULT_GEMINI_MODEL = "gemini-3.8-flash"
-        private val GEMINI_MODELS = arrayOf(
-            "gemini-3.8-flash",
-            "gemini-2.5-flash"
-        )
-        private val FALLBACK_GEMINI_MODELS = listOf(
-            "gemini-2.5-flash"
-        )
-        private const val GEMINI_MAX_RETRIES = 3
-        private const val GEMINI_RETRY_DELAY_MS = 2000L
-    }
 
     private lateinit var videoView: VideoView
     private lateinit var tvStatus: TextView
@@ -218,18 +207,8 @@ class MainActivity : AppCompatActivity() {
         }
 
         findViewById<Button>(R.id.btnTranslate).setOnClickListener {
-            val geminiKey = getGeminiApiKey()
-            if (geminiKey.isEmpty()) {
-                if (segments.isNotEmpty()) {
-                    translateExistingSegmentsWithGoogleFree()
-                } else {
-                    tvStatus.text = "ℹ️ មិនទាន់មាន Gemini API Key — សូមបញ្ចូលក្នុង '⚙️ API / Voice' ដើម្បីវិភាគវីដេអូ"
-                    Toast.makeText(this, "សូមបញ្ចូល Gemini API Key ក្នុង API / Voice សិន!", Toast.LENGTH_LONG).show()
-                }
-                return@setOnClickListener
-            }
             val uri = originalVideoUri ?: return@setOnClickListener Toast.makeText(this, "សូមរើសវីដេអូសិន!", Toast.LENGTH_SHORT).show()
-            tvStatus.text = "⏳ កំពុងបំបែកសំឡេង & បកប្រែតាមឃ្លា..."
+            tvStatus.text = "⏳ កំពុងស្កេនអក្សរចិន (ML Kit) & បកប្រែខ្មែរ (ឥតគិតថ្លៃ)..."
             analyzeVideoToSegments(uri)
         }
 
@@ -340,584 +319,500 @@ class MainActivity : AppCompatActivity() {
         }
     }
 
-    private fun apiHost(): String = "generativelanguage" + ".googleapis" + ".com"
-
-    private fun parseOrRepairJsonArray(raw: String): JSONArray {
-        val trimmed = raw.trim()
-        val arrStart = trimmed.indexOf('[')
-        val clean = if (arrStart >= 0) trimmed.substring(arrStart) else trimmed
-        try {
-            return JSONArray(clean)
-        } catch (origEx: Exception) {
-            var inString = false
-            var escaped = false
-            var braceDepth = 0
-            var lastCompleteObjEnd = -1
-            for (i in clean.indices) {
-                val c = clean[i]
-                if (escaped) {
-                    escaped = false
-                    continue
-                }
-                if (c == '\\' && inString) {
-                    escaped = true
-                    continue
-                }
-                if (c == '"') {
-                    inString = !inString
-                    continue
-                }
-                if (!inString) {
-                    if (c == '{') {
-                        braceDepth++
-                    } else if (c == '}' && braceDepth > 0) {
-                        braceDepth--
-                        if (braceDepth == 0) {
-                            lastCompleteObjEnd = i
-                        }
-                    }
-                }
-            }
-            if (lastCompleteObjEnd > 0) {
-                val repaired = clean.substring(0, lastCompleteObjEnd + 1).trimEnd(',', ' ', '\n', '\r', '\t') + "]"
-                return JSONArray(repaired)
-            }
-            throw origEx
+    private fun formatTimestampMs(ms: Long): String {
+        val totalSec = (ms / 1000L).coerceAtLeast(0L)
+        val hours = totalSec / 3600L
+        val mins = (totalSec % 3600L) / 60L
+        val secs = totalSec % 60L
+        return if (hours > 0L) {
+            String.format(Locale.US, "%02d:%02d:%02d", hours, mins, secs)
+        } else {
+            String.format(Locale.US, "%02d:%02d", mins, secs)
         }
     }
 
-    private fun getGeminiApiKey(): String {
-        return prefs.getString(PREF_GEMINI_API_KEY, "")?.trim().orEmpty()
+    private fun containsCjk(text: String): Boolean {
+        for (ch in text) {
+            val code = ch.code
+            if (code in 0x4E00..0x9FFF || code in 0x3400..0x4DBF || code in 0xF900..0xFAFF) {
+                return true
+            }
+        }
+        return false
     }
 
-    private fun getSelectedGeminiModel(): String {
-        val saved = prefs.getString(PREF_GEMINI_MODEL, DEFAULT_GEMINI_MODEL)?.trim().orEmpty()
-        return if (saved in GEMINI_MODELS) saved else DEFAULT_GEMINI_MODEL
+    private fun normalizeSubtitleText(text: String): String {
+        val sb = StringBuilder()
+        for (ch in text) {
+            if (ch.isLetterOrDigit() || containsCjk(ch.toString())) {
+                sb.append(ch.lowercaseChar())
+            }
+        }
+        return sb.toString()
     }
 
-    private fun buildGeminiModelOrder(primaryModel: String = getSelectedGeminiModel()): List<String> {
-        return (listOf(primaryModel) + FALLBACK_GEMINI_MODELS).distinct()
+    private fun isSimilarSubtitle(a: String, b: String): Boolean {
+        val na = normalizeSubtitleText(a)
+        val nb = normalizeSubtitleText(b)
+        if (na.isEmpty() || nb.isEmpty()) return false
+        if (na == nb) return true
+        val minLen = minOf(na.length, nb.length)
+        if (minLen >= 2 && (na.contains(nb) || nb.contains(na))) return true
+        val setA = na.toSet()
+        val setB = nb.toSet()
+        val intersection = setA.count { it in setB }
+        val union = (setA.size + setB.size - intersection).coerceAtLeast(1)
+        return (intersection.toFloat() / union.toFloat()) >= 0.72f
     }
 
-    private fun translateTextWithGoogleFree(text: String, targetLang: String = "km"): String? {
-        val clean = text.trim()
-        if (clean.isEmpty()) return ""
-        var conn: HttpURLConnection? = null
+    private fun extractSubtitleText(visionText: Text): String {
+        val lines = mutableListOf<Pair<Int, String>>()
+        for (block in visionText.textBlocks) {
+            for (line in block.lines) {
+                val cleaned = line.text.replace(Regex("\\s+"), " ").trim()
+                if (cleaned.isNotEmpty() && containsCjk(cleaned)) {
+                    val top = line.boundingBox?.top ?: 0
+                    lines.add(top to cleaned)
+                }
+            }
+        }
+        if (lines.isEmpty()) return ""
+        lines.sortBy { it.first }
+        return lines.joinToString(" ") { it.second }.trim()
+    }
+
+    private fun recognizeChineseText(
+        recognizer: com.google.mlkit.vision.text.TextRecognizer,
+        bitmap: Bitmap
+    ): String {
+        val latch = CountDownLatch(1)
+        var detectedText = ""
+        try {
+            val image = InputImage.fromBitmap(bitmap, 0)
+            recognizer.process(image)
+                .addOnSuccessListener { result ->
+                    detectedText = extractSubtitleText(result)
+                    latch.countDown()
+                }
+                .addOnFailureListener {
+                    latch.countDown()
+                }
+            latch.await(15, TimeUnit.SECONDS)
+        } catch (_: Exception) {
+            // Skip failed frame safely
+        }
+        return detectedText
+    }
+
+    private fun grabVideoFrameScaled(
+        retriever: MediaMetadataRetriever,
+        timeMs: Long,
+        targetW: Int,
+        targetH: Int
+    ): Bitmap? {
         return try {
-            val encoded = URLEncoder.encode(clean, "UTF-8")
-            val url = URL("https://translate.googleapis.com/translate_a/single?client=gtx&sl=auto&tl=$targetLang&dt=t&q=$encoded")
-            conn = (url.openConnection() as HttpURLConnection).apply {
-                requestMethod = "GET"
-                setRequestProperty("User-Agent", "Mozilla/5.0")
-                connectTimeout = 12000
-                readTimeout = 20000
+            val timeUs = timeMs * 1000L
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O_MR1 && targetW > 0 && targetH > 0) {
+                retriever.getScaledFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST, targetW, targetH)
+            } else {
+                val raw = retriever.getFrameAtTime(timeUs, MediaMetadataRetriever.OPTION_CLOSEST) ?: return null
+                if (targetW > 0 && targetH > 0 && (raw.width > targetW || raw.height > targetH)) {
+                    val scaled = Bitmap.createScaledBitmap(raw, targetW, targetH, true)
+                    if (scaled != raw) raw.recycle()
+                    scaled
+                } else {
+                    raw
+                }
             }
-            if (conn.responseCode !in 200..299) {
-                return null
+        } catch (_: Exception) {
+            try {
+                retriever.getFrameAtTime(timeMs * 1000L, MediaMetadataRetriever.OPTION_CLOSEST_SYNC)
+            } catch (_: Exception) {
+                null
             }
-            val body = BufferedReader(InputStreamReader(conn.inputStream, "UTF-8")).use { it.readText() }
+        }
+    }
+
+    private fun scanVideoForSubtitles(
+        retriever: MediaMetadataRetriever,
+        recognizer: com.google.mlkit.vision.text.TextRecognizer,
+        durationMs: Long,
+        targetW: Int,
+        targetH: Int,
+        cropBottomOnly: Boolean,
+        stepMs: Long
+    ): List<OcrSegmentCandidate> {
+        val candidates = mutableListOf<OcrSegmentCandidate>()
+        var currentText = ""
+        var currentStartMs = 0L
+        var currentEndMs = 0L
+        val totalFrames = ((durationMs / stepMs) + 1L).coerceAtLeast(1L)
+        var frameIdx = 0L
+        var t = 0L
+
+        while (t < durationMs) {
+            frameIdx++
+            val pct = ((frameIdx * 100L) / totalFrames).coerceIn(0L, 100L)
+            val passHint = if (cropBottomOnly) "" else " (Full Frame)"
+            safeStatus("🔍 កំពុងស្កេនអក្សរចិន ML Kit$passHint: $pct% (${formatTimestampMs(t)})...")
+
+            val frame = grabVideoFrameScaled(retriever, t, targetW, targetH)
+            val detected = if (frame != null) {
+                var crop: Bitmap? = null
+                try {
+                    val bmpToScan = if (cropBottomOnly && frame.height >= 120) {
+                        val yStart = (frame.height * 0.52f).toInt().coerceIn(0, frame.height - 60)
+                        crop = Bitmap.createBitmap(frame, 0, yStart, frame.width, frame.height - yStart)
+                        crop
+                    } else {
+                        frame
+                    }
+                    recognizeChineseText(recognizer, bmpToScan)
+                } catch (_: Exception) {
+                    ""
+                } finally {
+                    if (crop != null && crop != frame) {
+                        try { crop.recycle() } catch (_: Exception) {}
+                    }
+                    try { frame.recycle() } catch (_: Exception) {}
+                }
+            } else {
+                ""
+            }
+
+            if (detected.isNotEmpty()) {
+                if (currentText.isEmpty()) {
+                    currentText = detected
+                    currentStartMs = t
+                    currentEndMs = (t + stepMs).coerceAtMost(durationMs)
+                } else if (isSimilarSubtitle(currentText, detected)) {
+                    currentEndMs = (t + stepMs).coerceAtMost(durationMs)
+                    if (detected.length > currentText.length) {
+                        currentText = detected
+                    }
+                } else {
+                    candidates.add(
+                        OcrSegmentCandidate(
+                            startMs = currentStartMs,
+                            endMs = maxOf(currentEndMs, currentStartMs + 1000L).coerceAtMost(durationMs),
+                            text = currentText
+                        )
+                    )
+                    currentText = detected
+                    currentStartMs = t
+                    currentEndMs = (t + stepMs).coerceAtMost(durationMs)
+                }
+            } else if (currentText.isNotEmpty()) {
+                candidates.add(
+                    OcrSegmentCandidate(
+                        startMs = currentStartMs,
+                        endMs = maxOf(currentEndMs, currentStartMs + 1000L).coerceAtMost(durationMs),
+                        text = currentText
+                    )
+                )
+                currentText = ""
+            }
+
+            t += stepMs
+        }
+
+        if (currentText.isNotEmpty()) {
+            candidates.add(
+                OcrSegmentCandidate(
+                    startMs = currentStartMs,
+                    endMs = maxOf(currentEndMs, currentStartMs + 1000L).coerceAtMost(durationMs),
+                    text = currentText
+                )
+            )
+        }
+        return candidates
+    }
+
+    private fun extractChineseSubtitlesFromVideo(videoUri: Uri): List<OcrSegmentCandidate> {
+        val retriever = MediaMetadataRetriever()
+        val recognizer = TextRecognition.getClient(ChineseTextRecognizerOptions.Builder().build())
+        return try {
+            retriever.setDataSource(this, videoUri)
+            val durationMs = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+            if (durationMs <= 0L) {
+                safeStatus("⚠️ មិនអាចអានរយៈពេលវីដេអូបានទេ")
+                return emptyList()
+            }
+
+            val rawW = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_WIDTH)?.toIntOrNull() ?: 720
+            val rawH = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_HEIGHT)?.toIntOrNull() ?: 1280
+            val rot = retriever.extractMetadata(MediaMetadataRetriever.METADATA_KEY_VIDEO_ROTATION)?.toIntOrNull() ?: 0
+            val vidW = (if (rot == 90 || rot == 270) rawH else rawW).coerceAtLeast(1)
+            val vidH = (if (rot == 90 || rot == 270) rawW else rawH).coerceAtLeast(1)
+            val maxDim = 960f
+            val scale = minOf(1f, maxDim / maxOf(vidW, vidH).toFloat())
+            val targetW = (vidW * scale).toInt().coerceAtLeast(1)
+            val targetH = (vidH * scale).toInt().coerceAtLeast(1)
+
+            val stepMs = when {
+                durationMs <= 120_000L -> 500L
+                durationMs <= 300_000L -> 750L
+                else -> 1000L
+            }
+
+            val lowerPass = scanVideoForSubtitles(
+                retriever = retriever,
+                recognizer = recognizer,
+                durationMs = durationMs,
+                targetW = targetW,
+                targetH = targetH,
+                cropBottomOnly = true,
+                stepMs = stepMs
+            )
+            if (lowerPass.isNotEmpty()) {
+                lowerPass
+            } else {
+                // Fallback: scan entire frame in case subtitles are placed near the top or center
+                scanVideoForSubtitles(
+                    retriever = retriever,
+                    recognizer = recognizer,
+                    durationMs = durationMs,
+                    targetW = targetW,
+                    targetH = targetH,
+                    cropBottomOnly = false,
+                    stepMs = stepMs
+                )
+            }
+        } catch (e: Exception) {
+            safeStatus("⚠️ ML Kit OCR Error: ${e.message}")
+            emptyList()
+        } finally {
+            try { recognizer.close() } catch (_: Exception) {}
+            try { retriever.release() } catch (_: Exception) {}
+        }
+    }
+
+    private fun parseGoogleTranslateJson(body: String): String? {
+        return try {
             val root = JSONArray(body)
             val sentences = root.optJSONArray(0) ?: return null
             val sb = StringBuilder()
             for (i in 0 until sentences.length()) {
-                val part = sentences.optJSONArray(i)?.optString(0, "") ?: ""
-                sb.append(part)
+                val entry = sentences.optJSONArray(i) ?: continue
+                val piece = entry.optString(0, "")
+                if (piece.isNotEmpty() && piece != "null") {
+                    sb.append(piece)
+                }
             }
-            val translated = sb.toString().trim()
-            if (translated.isEmpty()) null else translated
+            val result = sb.toString().trim()
+            if (result.isEmpty()) null else result
         } catch (_: Exception) {
             null
-        } finally {
-            try { conn?.disconnect() } catch (_: Exception) {}
         }
     }
 
-    private fun translateBatchWithGoogleFree(
-        batchList: List<JSONObject>,
-        contextLabel: String = ""
-    ): Pair<List<DubSegment>, Int> {
-        val result = mutableListOf<DubSegment>()
-        var successCount = 0
-        val prefix = if (contextLabel.isNotEmpty()) "$contextLabel " else ""
-        for (idx in batchList.indices) {
-            val o = batchList[idx]
-            val src = o.optString("src", "").trim()
-            val existingKh = o.optString("kh", "").trim()
-            safeStatus("🌐 ${prefix}កំពុងបកប្រែដោយ Google Translate (ឥតគិតថ្លៃ) ${idx + 1}/${batchList.size}...")
-            val translated = if (src.isNotEmpty()) translateTextWithGoogleFree(src, "km") else null
-            val finalKh = when {
-                !translated.isNullOrEmpty() -> {
-                    successCount++
-                    translated
-                }
-                existingKh.isNotEmpty() -> existingKh
-                else -> "(បកប្រែមិនបានសម្រេច)"
-            }
-            result.add(
-                DubSegment(
-                    index = 0,
-                    time = o.optString("time", "00:00 - 00:03"),
-                    src = src,
-                    kh = finalKh,
-                    character = o.optString("character", "FEMALE"),
-                    acting = o.optString("acting", "និយាយធម្មជាតិ"),
-                    vocalDelivery = o.optString("vocal_delivery", "")
-                )
-            )
+    private fun requestGoogleTranslateKm(text: String, sourceLang: String = "zh-CN"): String? {
+        val clean = text.trim()
+        if (clean.isEmpty()) return ""
+        val encoded = try {
+            URLEncoder.encode(clean, "UTF-8")
+        } catch (_: Exception) {
+            return null
         }
-        return result to successCount
-    }
-
-    private fun translateExistingSegmentsWithGoogleFree() {
-        val snapshot = segments.toList()
-        if (snapshot.isEmpty()) {
-            safeStatus("ℹ️ មិនទាន់មាន Gemini API Key — សូមបញ្ចូលក្នុង '⚙️ API / Voice' ដើម្បីវិភាគវីដេអូ")
-            return
-        }
-        Thread {
-            var successCount = 0
-            for (i in snapshot.indices) {
-                val seg = snapshot[i]
-                safeStatus("🌐 កំពុងបកប្រែដោយ Google Translate (ឥតគិតថ្លៃ) ${i + 1}/${snapshot.size}...")
-                val translated = translateTextWithGoogleFree(seg.src, "km")
-                if (!translated.isNullOrEmpty()) {
-                    seg.kh = translated
-                    seg.audioFile = null
-                    successCount++
+        val urlStr = "https://translate.googleapis.com/translate_a/single?client=gtx&sl=$sourceLang&tl=km&dt=t&q=$encoded"
+        for (attempt in 0..2) {
+            var conn: HttpURLConnection? = null
+            try {
+                conn = (URL(urlStr).openConnection() as HttpURLConnection).apply {
+                    requestMethod = "GET"
+                    setRequestProperty("User-Agent", "Mozilla/5.0")
+                    setRequestProperty("Accept", "application/json")
+                    connectTimeout = 12000
+                    readTimeout = 20000
                 }
-            }
-            previewVideoFile = null
-            runOnUiThread {
-                if (isFinishing || isDestroyed) return@runOnUiThread
-                renderSegmentCards()
-                tvStatus.text = if (successCount > 0) {
-                    "✅ បកប្រែបាន $successCount/${snapshot.size} ឃ្លា (Google Translate ឥតគិតថ្លៃ)!"
-                } else {
-                    "⚠️ មិនអាចបកប្រែតាម Google Translate បានទេ (សូមពិនិត្យអ៊ីនធឺណិត)"
+                val code = conn.responseCode
+                if (code in 200..299) {
+                    val body = BufferedReader(InputStreamReader(conn.inputStream, "UTF-8")).use { it.readText() }
+                    val parsed = parseGoogleTranslateJson(body)
+                    if (!parsed.isNullOrEmpty()) return parsed
                 }
-            }
-        }.start()
-    }
-
-    private fun callGeminiGenerateContent(
-        basePayload: JSONObject,
-        primaryModel: String = getSelectedGeminiModel(),
-        apiKey: String = getGeminiApiKey(),
-        contextLabel: String = ""
-    ): GeminiApiResult {
-        if (apiKey.isBlank()) {
-            return GeminiApiResult(false, 401, "Missing Gemini API Key", primaryModel)
-        }
-        val modelsToTry = buildGeminiModelOrder(primaryModel)
-        val payloadStr = basePayload.toString()
-        val prefix = if (contextLabel.isNotEmpty()) "$contextLabel " else ""
-        var lastCode = -1
-        var lastBody = ""
-        var lastModel = primaryModel
-
-        for (mIdx in modelsToTry.indices) {
-            val model = modelsToTry[mIdx]
-            lastModel = model
-            var shouldFallback = false
-
-            for (attempt in 0..GEMINI_MAX_RETRIES) {
-                var conn: HttpURLConnection? = null
-                try {
-                    conn = (URL("https://${apiHost()}/v1beta/models/$model:generateContent?key=$apiKey").openConnection() as HttpURLConnection).apply {
-                        requestMethod = "POST"
-                        setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                        connectTimeout = 20000
-                        readTimeout = 90000
-                        doOutput = true
+                if (code == 429 || code == 503) {
+                    try { Thread.sleep(1000L * (attempt + 1)) } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return null
                     }
-                    OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payloadStr) }
-                    val code = conn.responseCode
-                    val stream = if (code in 200..299) conn.inputStream else conn.errorStream
-                    val resStr = if (stream != null) {
-                        BufferedReader(InputStreamReader(stream, "UTF-8")).use { it.readText() }
+                    continue
+                }
+                if (code !in 200..299) return null
+            } catch (_: Exception) {
+                if (attempt < 2) {
+                    try { Thread.sleep(1000L * (attempt + 1)) } catch (_: InterruptedException) {
+                        Thread.currentThread().interrupt()
+                        return null
+                    }
+                }
+            } finally {
+                try { conn?.disconnect() } catch (_: Exception) {}
+            }
+        }
+        return null
+    }
+
+    private fun translateSingleWithGoogleFree(text: String): String? {
+        val primary = requestGoogleTranslateKm(text, "zh-CN")
+        if (!primary.isNullOrEmpty() && !containsCjk(primary)) return primary
+        val auto = requestGoogleTranslateKm(text, "auto")
+        if (!auto.isNullOrEmpty()) return auto
+        return primary
+    }
+
+    private fun translateTextsBatchWithGoogleFree(texts: List<String>): List<String?> {
+        if (texts.isEmpty()) return emptyList()
+        val results = arrayOfNulls<String>(texts.size)
+        val maxBatchSize = 10
+        val maxBatchChars = 900
+        var startIdx = 0
+
+        while (startIdx < texts.size) {
+            var endIdx = startIdx
+            var charCount = 0
+            while (endIdx < texts.size && (endIdx - startIdx) < maxBatchSize) {
+                val len = texts[endIdx].length + 1
+                if (endIdx > startIdx && charCount + len > maxBatchChars) break
+                charCount += len
+                endIdx++
+            }
+
+            safeStatus("🌐 កំពុងបកប្រែខ្មែរ (Google Translate Free) ${startIdx + 1}-$endIdx/${texts.size}...")
+            val batch = texts.subList(startIdx, endIdx).map { it.replace("\n", " ").trim() }
+            val joined = batch.joinToString("\n")
+            val batchOut = requestGoogleTranslateKm(joined, "zh-CN")
+            val splitLines = batchOut?.split("\n")?.map { it.trim() }
+
+            if (splitLines != null && splitLines.size == batch.size && splitLines.none { it.isEmpty() }) {
+                for (i in batch.indices) {
+                    val line = splitLines[i]
+                    results[startIdx + i] = if (containsCjk(line)) {
+                        translateSingleWithGoogleFree(batch[i]) ?: line
                     } else {
-                        ""
+                        line
                     }
-                    lastCode = code
-                    lastBody = resStr
-
-                    if (code in 200..299) {
-                        return GeminiApiResult(true, code, resStr, model)
-                    }
-
-                    if (code == 404) {
-                        if (mIdx < modelsToTry.lastIndex) {
-                            shouldFallback = true
-                            break
-                        } else {
-                            return GeminiApiResult(false, lastCode, lastBody, model)
-                        }
-                    }
-
-                    if (code == 503 || code == 429) {
-                        if (attempt < GEMINI_MAX_RETRIES) {
-                            val retryNum = attempt + 1
-                            safeStatus("⏳ ${prefix}Error $code ($model) — ព្យាយាមឡើងវិញ $retryNum/$GEMINI_MAX_RETRIES ក្នុង 2 វិនាទី...")
-                            try {
-                                Thread.sleep(GEMINI_RETRY_DELAY_MS)
-                            } catch (_: InterruptedException) {
-                                Thread.currentThread().interrupt()
-                                return GeminiApiResult(false, lastCode, lastBody, model)
-                            }
-                            continue
-                        } else if (code == 503 && mIdx < modelsToTry.lastIndex) {
-                            shouldFallback = true
-                            break
-                        } else {
-                            return GeminiApiResult(false, lastCode, lastBody, model)
-                        }
-                    } else {
-                        return GeminiApiResult(false, lastCode, lastBody, model)
-                    }
-                } catch (e: Exception) {
-                    return GeminiApiResult(false, -1, e.message ?: "Network error", model)
-                } finally {
-                    try { conn?.disconnect() } catch (_: Exception) {}
+                }
+            } else {
+                for (i in batch.indices) {
+                    val src = batch[i]
+                    results[startIdx + i] = if (src.isNotEmpty()) translateSingleWithGoogleFree(src) else ""
                 }
             }
 
-            if (shouldFallback && mIdx < modelsToTry.lastIndex) {
-                val nextModel = modelsToTry[mIdx + 1]
-                safeStatus("🔄 ${prefix}$model ជាប់ Error $lastCode — ប្តូរទៅប្រើ $nextModel ដោយស្វ័យប្រវត្តិ...")
+            startIdx = endIdx
+            if (startIdx < texts.size) {
+                try { Thread.sleep(120L) } catch (_: InterruptedException) {
+                    Thread.currentThread().interrupt()
+                    break
+                }
             }
         }
 
-        return GeminiApiResult(false, lastCode, lastBody, lastModel)
+        return results.toList()
     }
 
     private fun analyzeVideoToSegments(videoUri: Uri) {
         Thread {
             try {
-                val geminiKey = getGeminiApiKey()
-                if (geminiKey.isBlank()) {
-                    if (segments.isNotEmpty()) {
-                        translateExistingSegmentsWithGoogleFree()
-                    } else {
-                        safeStatus("ℹ️ មិនទាន់មាន Gemini API Key — សូមបញ្ចូលក្នុង '⚙️ API / Voice' ដើម្បីវិភាគវីដេអូ")
-                    }
+                safeStatus("🔍 កំពុងចាប់ផ្តើមស្កេនអក្សរចិនលើវីដេអូ (ML Kit Free)...")
+                val ocrItems = extractChineseSubtitlesFromVideo(videoUri)
+                if (ocrItems.isEmpty()) {
+                    safeStatus("⚠️ រកមិនឃើញអក្សរចិន (Subtitle) លើវីដេអូនេះទេ")
                     return@Thread
                 }
 
-                safeStatus("⏳ កំពុងបង្ហោះវីដេអូទៅ Gemini...")
-                val videoBytes = contentResolver.openInputStream(videoUri)?.use { it.readBytes() } ?: return@Thread
-                val mimeType = contentResolver.getType(videoUri) ?: "video/mp4"
-                val upConn = (URL("https://${apiHost()}/upload/v1beta/files?uploadType=media&key=$geminiKey").openConnection() as HttpURLConnection).apply {
-                    requestMethod = "POST"
-                    setRequestProperty("X-Goog-Upload-Protocol", "raw")
-                    setRequestProperty("Content-Type", mimeType)
-                    connectTimeout = 20000
-                    readTimeout = 90000
-                    doOutput = true
-                }
-                val fileUri: String
-                try {
-                    upConn.outputStream.use { it.write(videoBytes) }
-                    val upCode = upConn.responseCode
-                    val upStream = if (upCode in 200..299) upConn.inputStream else upConn.errorStream
-                    val upRes = if (upStream != null) {
-                        BufferedReader(InputStreamReader(upStream, "UTF-8")).use { it.readText() }
-                    } else {
-                        ""
-                    }
-                    if (upCode !in 200..299) {
-                        safeStatus("⚠️ Gemini Upload Error ($upCode): $upRes")
-                        return@Thread
-                    }
-                    fileUri = JSONObject(upRes).getJSONObject("file").getString("uri")
-                } finally {
-                    try { upConn.disconnect() } catch (_: Exception) {}
-                }
-
-                val selectedModel = getSelectedGeminiModel()
-                safeStatus("⏳ កំពុងវិភាគរូបភាព និងបំបែកឃ្លា ($selectedModel)...")
-                val prompt = "អ្នកគឺជាអ្នកដឹកនាំបញ្ចូលសំឡេងរឿងចិន-ខ្មែរអាជីព។ សូមមើលរូបភាព ស្តាប់សំឡេងដើម និងអានអក្សរចិន (Subtitle) នៅលើអេក្រង់វីដេអូនេះ រួចបំបែកជាឃ្លាៗតាមម៉ោងជាក់ស្តែង ហើយឆ្លើយជា JSON Array តែប៉ុណ្ណោះ៖\n" +
-                    "មាន key: \"time\" (ឧ. \"00:01 - 00:04\"), \"src\" (អក្សរចិនលើអេក្រង់ កែពាក្យ OCR ឱ្យត្រូវតាមបរិបទ), \"character\" (ជ្រើសរើសមួយ: MALE, FEMALE, CHILD, ELDER_MALE, ELDER_FEMALE), " +
-                    "\"acting\" (របៀបលើកដាក់ទឹកដមសំឡេងខ្លីៗជាភាសាខ្មែរតាមសាច់រឿង ឧ. និយាយខឹងសម្បា, និយាយយំអួលដើមក, និយាយខ្សឹបៗ), " +
-                    "និង \"vocal_delivery\" (វិភាគសំឡេងដើមក្នុងវីដេអូឱ្យលម្អិតជាភាសាអង់គ្លេសសម្រាប់ Voice Actor: pitch contour, speed, tone e.g. whispering softly, excited rush, angry drop, crying tremble)។ " +
-                    "ចំណាំ៖ មិនបាច់សរសេរ field \"kh\" ក្នុងដំណាក់កាលនេះទេ (ទុកទទេ ឬមិនបាច់ដាក់)។"
-
-                val fd = JSONObject(); fd.put("mime_type", mimeType as Any); fd.put("file_uri", fileUri as Any)
-                val p1 = JSONObject(); p1.put("file_data", fd as Any)
-                val p2 = JSONObject(); p2.put("text", prompt as Any)
-                val parts = JSONArray(); parts.put(p1); parts.put(p2)
-                val genConfig = JSONObject()
-                    .put("maxOutputTokens", 8192)
-                    .put("responseMimeType", "application/json")
-                    .put("thinkingConfig", JSONObject().put("thinkingBudget", 512))
-
-                val payload = JSONObject()
-                    .put("contents", JSONArray().put(JSONObject().put("parts", parts as Any)))
-                    .put("generationConfig", genConfig)
-
-                val apiResult = callGeminiGenerateContent(payload, selectedModel, geminiKey)
-                if (!apiResult.isSuccess) {
-                    safeStatus("⚠️ Gemini API Error (${apiResult.code}, ${apiResult.modelUsed}): ${apiResult.body}")
-                    return@Thread
-                }
-                val activeModel = apiResult.modelUsed
-                val resStr = apiResult.body
-
-                val root = JSONObject(resStr)
-                val candidate = root.optJSONArray("candidates")?.optJSONObject(0)
-                val contentObj = candidate?.optJSONObject("content")
-                val firstPart = contentObj?.optJSONArray("parts")?.optJSONObject(0)
-                var raw = firstPart?.optString("text", "")?.trim() ?: ""
-                if (raw.isEmpty()) {
-                    val reason = candidate?.optString("finishReason", "EMPTY") ?: "NO_CANDIDATE"
-                    safeStatus("⚠️ API មិនមានអត្ថបទឆ្លើយតប ($reason)")
-                    return@Thread
-                }
-                raw = raw.removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-                val arr = parseOrRepairJsonArray(raw)
-                val rawSegments = mutableListOf<JSONObject>()
-                for (i in 0 until arr.length()) {
-                    val o = arr.optJSONObject(i) ?: continue
-                    rawSegments.add(o)
-                }
-
-                if (rawSegments.isEmpty()) {
-                    safeStatus("⚠️ រកមិនឃើញឃ្លាវីដេអូទេ")
-                    return@Thread
-                }
-
-                safeStatus("⏳ កំពុងបកប្រែជា Batch 25 ឃ្លា Parallel ($activeModel)...")
-
-                val batchSize = 25
-                val batches = rawSegments.chunked(batchSize)
-                val translatedSegments = arrayOfNulls<List<DubSegment>>(batches.size)
-                val usedModels = java.util.Collections.synchronizedSet(LinkedHashSet<String>())
-                val latch = CountDownLatch(batches.size)
-
-                val activeProfile = voiceProfiles[activeVoiceSlot]
-                val voiceStyleHint = if (activeProfile != null) {
-                    "ទម្រង់សំឡេងដែលបានជ្រើសរើស (${activeProfile.label}): ${activeProfile.toneStyle}។"
-                } else ""
-
-                for (bIdx in batches.indices) {
-                    val batchList = batches[bIdx]
-                    Thread {
-                        try {
-                            val batchArray = JSONArray()
-                            for (item in batchList) {
-                                batchArray.put(JSONObject().apply {
-                                    put("time", item.optString("time", ""))
-                                    put("src", item.optString("src", ""))
-                                    put("character", item.optString("character", "FEMALE"))
-                                    put("acting", item.optString("acting", "និយាយធម្មជាតិ"))
-                                    put("vocal_delivery", item.optString("vocal_delivery", ""))
-                                })
-                            }
-
-                            val transPrompt = "អ្នកគឺជាអ្នកបកប្រែ និងកែសម្រួលការបញ្ចូលសំឡេងរឿងចិន-ខ្មែរអាជីព។ ខាងក្រោមនេះជាបញ្ជីឃ្លា (JSON Array)៖\n" +
-                                batchArray.toString() + "\n\n" +
-                                "សូមបកប្រែ និងកែសម្រួល field \"kh\" សម្រាប់រាល់ឃ្លាទាំងអស់ដោយបំពេញលក្ខខណ្ឌដូចខាងក្រោម៖\n" +
-                                "1. ជាភាសាខ្មែរនិយាយធម្មជាតិ ស៊ីជម្រៅ ពិរោះ យល់ន័យសាច់រឿងភាពយន្តយ៉ាងច្បាស់។\n" +
-                                "2. កែពាក្យ OCR ដើម (src) ដែលខុស ឬអានមិនយល់ ឱ្យត្រូវទៅតាមអត្ថន័យពិតនៃសាច់រឿង។\n" +
-                                "3. ហាមដាច់ខាតមិនឱ្យមានអក្សរចិន ឬអង់គ្លេសលាយឡំក្នុងអត្ថបទបកប្រែខ្មែរ (`kh`) ឡើយ។\n" +
-                                "4. រក្សាទុក format JSON Array ដើមដដែល ដោយបន្ថែម ឬកំណត់តម្លៃ field \"kh\" និងអាចកែសម្រួល \"src\" ឱ្យត្រូវប្រសិនបើ OCR ខុស។ ឆ្លើយជា JSON Array សុទ្ធសាធ។ " + voiceStyleHint
-
-                            val tParts = JSONArray().put(JSONObject().put("text", transPrompt))
-                            val tGenConfig = JSONObject()
-                                .put("maxOutputTokens", 8192)
-                                .put("responseMimeType", "application/json")
-                                .put("thinkingConfig", JSONObject().put("thinkingBudget", 512))
-
-                            val tPayload = JSONObject()
-                                .put("contents", JSONArray().put(JSONObject().put("parts", tParts)))
-                                .put("generationConfig", tGenConfig)
-
-                            val tResult = callGeminiGenerateContent(
-                                basePayload = tPayload,
-                                primaryModel = activeModel,
-                                apiKey = geminiKey,
-                                contextLabel = "[Batch ${bIdx + 1}/${batches.size}]"
-                            )
-
-                            if (tResult.isSuccess) {
-                                usedModels.add(tResult.modelUsed)
-                                var tRaw = JSONObject(tResult.body).optJSONArray("candidates")?.optJSONObject(0)?.optJSONObject("content")?.optJSONArray("parts")?.optJSONObject(0)?.optString("text", "")?.trim() ?: ""
-                                tRaw = tRaw.removePrefix("```json").removePrefix("```").removeSuffix("```").trim()
-                                val tArr = parseOrRepairJsonArray(tRaw)
-                                val subSegs = mutableListOf<DubSegment>()
-                                for (i in 0 until tArr.length()) {
-                                    val o = tArr.optJSONObject(i) ?: continue
-                                    subSegs.add(DubSegment(
-                                        index = 0,
-                                        time = o.optString("time", "00:00 - 00:03"),
-                                        src = o.optString("src", ""),
-                                        kh = o.optString("kh", ""),
-                                        character = o.optString("character", "FEMALE"),
-                                        acting = o.optString("acting", "និយាយធម្មជាតិ"),
-                                        vocalDelivery = o.optString("vocal_delivery", "")
-                                    ))
-                                }
-                                translatedSegments[bIdx] = subSegs
-                            } else if (tResult.code == 404 || tResult.code == 503 || geminiKey.isBlank()) {
-                                safeStatus("🔄 [Batch ${bIdx + 1}/${batches.size}] Gemini Error ${tResult.code} — ប្តូរទៅ Google Translate (ឥតគិតថ្លៃ)...")
-                                val (gtSegs, gtOk) = translateBatchWithGoogleFree(batchList, "[Batch ${bIdx + 1}/${batches.size}]")
-                                if (gtOk > 0) usedModels.add("Google Translate (Free)")
-                                translatedSegments[bIdx] = gtSegs
-                            } else {
-                                val fallbackSegs = batchList.map { o ->
-                                    DubSegment(
-                                        index = 0,
-                                        time = o.optString("time", "00:00 - 00:03"),
-                                        src = o.optString("src", ""),
-                                        kh = o.optString("kh", "(បកប្រែមិនបានសម្រេច)"),
-                                        character = o.optString("character", "FEMALE"),
-                                        acting = o.optString("acting", "និយាយធម្មជាតិ"),
-                                        vocalDelivery = o.optString("vocal_delivery", "")
-                                    )
-                                }
-                                translatedSegments[bIdx] = fallbackSegs
-                            }
-                        } catch (e: Exception) {
-                            val fallbackSegs = batchList.map { o ->
-                                DubSegment(
-                                    index = 0,
-                                    time = o.optString("time", "00:00 - 00:03"),
-                                    src = o.optString("src", ""),
-                                    kh = o.optString("kh", ""),
-                                    character = o.optString("character", "FEMALE"),
-                                    acting = o.optString("acting", "និយាយធម្មជាតិ"),
-                                    vocalDelivery = o.optString("vocal_delivery", "")
-                                )
-                            }
-                            translatedSegments[bIdx] = fallbackSegs
-                        } finally {
-                            latch.countDown()
-                        }
-                    }.start()
-                }
-
-                latch.await(180, TimeUnit.SECONDS)
+                safeStatus("🌐 រកឃើញ ${ocrItems.size} ឃ្លា — កំពុងបកប្រែជាភាសាខ្មែរ (Google Translate Free)...")
+                val srcTexts = ocrItems.map { it.text }
+                val khTexts = translateTextsBatchWithGoogleFree(srcTexts)
 
                 val finalSegments = mutableListOf<DubSegment>()
-                for (subList in translatedSegments) {
-                    if (subList != null) {
-                        finalSegments.addAll(subList)
-                    }
+                var translatedCount = 0
+                for (i in ocrItems.indices) {
+                    val item = ocrItems[i]
+                    val kh = khTexts.getOrNull(i)?.trim().orEmpty()
+                    if (kh.isNotEmpty()) translatedCount++
+                    val timeRange = "${formatTimestampMs(item.startMs)} - ${formatTimestampMs(item.endMs)}"
+                    finalSegments.add(
+                        DubSegment(
+                            index = i + 1,
+                            time = timeRange,
+                            src = item.text,
+                            kh = if (kh.isNotEmpty()) kh else item.text,
+                            character = if (activeVoiceSlot == 1) "MALE" else "FEMALE",
+                            acting = "និយាយធម្មជាតិ",
+                            vocalDelivery = ""
+                        )
+                    )
                 }
 
                 segments.clear()
-                for (i in finalSegments.indices) {
-                    val seg = finalSegments[i]
-                    segments.add(seg.copy(index = i + 1))
-                }
+                segments.addAll(finalSegments)
+                previewVideoFile = null
 
-                val modelsLabel = synchronized(usedModels) {
-                    if (usedModels.isNotEmpty()) usedModels.joinToString(", ") else activeModel
-                }
+                val activeVoiceLabel = voiceProfiles[activeVoiceSlot]?.label ?: "Edge TTS"
                 runOnUiThread {
                     if (isFinishing || isDestroyed) return@runOnUiThread
                     renderSegmentCards()
-                    tvStatus.text = "✅ បកប្រែបាន ${segments.size} ឃ្លា (Parallel Batch 25 - $modelsLabel) រួចរាល់!"
+                    tvStatus.text = if (translatedCount == finalSegments.size) {
+                        "✅ ចាប់អក្សរ & បកប្រែបាន ${segments.size} ឃ្លា (100% Free | $activeVoiceLabel)!"
+                    } else {
+                        "⚠️ បកប្រែបាន $translatedCount/${finalSegments.size} ឃ្លា (សូមពិនិត្យអ៊ីនធឺណិតសម្រាប់ឃ្លាដែលនៅសល់)"
+                    }
                 }
-
             } catch (e: Exception) {
-                runOnUiThread { tvStatus.text = "Error: ${e.message}" }
+                safeStatus("Error: ${e.message}")
             }
         }.start()
     }
+
     private fun showVoiceSettingsDialog() {
         val layout = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             setPadding(48, 32, 48, 16)
         }
 
-        val tvModelLabel = TextView(this).apply {
-            text = "🤖 ម៉ូដែល Gemini AI (Translation Model):"
-            textSize = 14f
-            setPadding(0, 0, 0, 8)
-        }
-        val modelAdapter = ArrayAdapter(
-            this,
-            android.R.layout.simple_spinner_item,
-            GEMINI_MODELS
-        ).apply {
-            setDropDownViewResource(android.R.layout.simple_spinner_dropdown_item)
-        }
-        val currentModel = getSelectedGeminiModel()
-        val spGeminiModel = Spinner(this).apply {
-            adapter = modelAdapter
-            setSelection(GEMINI_MODELS.indexOf(currentModel).coerceAtLeast(0))
-        }
-        val etGeminiApiKey = EditText(this).apply {
-            hint = "Gemini API Key (ទុកទទេ = Google Translate ឥតគិតថ្លៃ)"
-            setText(getGeminiApiKey())
-            setSingleLine()
-        }
-        val tvModelHint = TextView(this).apply {
-            text = "Auto-retry 3 ដង (រង់ចាំ 2s) ពេល Error 503/429 និងប្តូរទៅ Fallback (gemini-2.5-flash → Google Translate) ពេល Error 404/503 ឬគ្មាន Key។"
-            textSize = 11f
-            setPadding(0, 6, 0, 24)
-        }
-
-        val tvHint = TextView(this).apply {
-            text = "ទុកទទេដើម្បីប្រើសំឡេង Microsoft Edge Neural (ឥតគិតថ្លៃ) ឬបញ្ចូល ElevenLabs API Key + Voice ID ខាងក្រោម៖"
+        val tvInfo = TextView(this).apply {
+            text = "100% ឥតគិតថ្លៃ (No API Key)\n• ចាប់អក្សរចិន: Google ML Kit OCR (Offline)\n• បកប្រែខ្មែរ: Google Translate (Free)\n• សំឡេងនិយាយ: Microsoft Edge Khmer Neural TTS"
             textSize = 13f
-            setPadding(0, 0, 0, 20)
-        }
-        val etApiKey = EditText(this).apply {
-            hint = "ElevenLabs API Key (xi-api-key)"
-            setText(prefs.getString("elevenlabs_api_key", "") ?: "")
-            setSingleLine()
-        }
-        val etVoiceId = EditText(this).apply {
-            hint = "ElevenLabs Voice ID"
-            setText(prefs.getString("elevenlabs_voice_id", "") ?: "")
-            setSingleLine()
+            setPadding(0, 0, 0, 24)
         }
 
-        layout.addView(tvModelLabel)
-        layout.addView(spGeminiModel)
-        layout.addView(etGeminiApiKey)
-        layout.addView(tvModelHint)
-        layout.addView(tvHint)
-        layout.addView(etApiKey)
-        layout.addView(etVoiceId)
-
-        val scrollView = ScrollView(this).apply {
-            addView(layout)
+        val tvVoiceTitle = TextView(this).apply {
+            text = "🎙️ ជ្រើសរើសសំឡេងនិយាយខ្មែរ (Edge TTS):"
+            textSize = 14f
+            setPadding(0, 0, 0, 12)
         }
+
+        val radioGroup = RadioGroup(this).apply {
+            orientation = RadioGroup.VERTICAL
+        }
+        val rbMale = RadioButton(this).apply {
+            id = 1
+            text = "🤖 សំឡេងប្រុសខ្មែរ — km-KH-PisethNeural"
+            textSize = 14f
+            setPadding(8, 12, 8, 12)
+        }
+        val rbFemale = RadioButton(this).apply {
+            id = 2
+            text = "🎙️ សំឡេងស្រីខ្មែរ — km-KH-SreymomNeural"
+            textSize = 14f
+            setPadding(8, 12, 8, 12)
+        }
+        radioGroup.addView(rbMale)
+        radioGroup.addView(rbFemale)
+        radioGroup.check(if (activeVoiceSlot == 2) 2 else 1)
+
+        layout.addView(tvInfo)
+        layout.addView(tvVoiceTitle)
+        layout.addView(radioGroup)
 
         AlertDialog.Builder(this)
-            .setTitle("⚙️ API / Voice Settings")
-            .setView(scrollView)
+            .setTitle("🎙️ Voice Settings (Edge TTS)")
+            .setView(layout)
             .setPositiveButton("រក្សាទុក") { _, _ ->
-                val selectedModel = GEMINI_MODELS.getOrElse(spGeminiModel.selectedItemPosition) { DEFAULT_GEMINI_MODEL }
-                val geminiKey = etGeminiApiKey.text.toString().trim()
-                val prevKey = prefs.getString("elevenlabs_api_key", "") ?: ""
-                val prevVid = prefs.getString("elevenlabs_voice_id", "") ?: ""
-                val key = etApiKey.text.toString().trim()
-                val vid = etVoiceId.text.toString().trim()
-                prefs.edit()
-                    .putString(PREF_GEMINI_MODEL, selectedModel)
-                    .putString(PREF_GEMINI_API_KEY, geminiKey)
-                    .putString("elevenlabs_api_key", key)
-                    .putString("elevenlabs_voice_id", vid)
-                    .apply()
-                if (key != prevKey || vid != prevVid) {
-                    invalidateSegmentAudioCache()
-                    previewVideoFile = null
-                }
-                val aiLabel = if (geminiKey.isNotEmpty()) selectedModel else "Google Translate (Free)"
-                val voiceLabel = if (key.isNotEmpty() && vid.isNotEmpty()) "ElevenLabs" else "Microsoft Edge Khmer Neural"
-                tvStatus.text = "✅ AI: $aiLabel | Voice: $voiceLabel"
-            }
-            .setNeutralButton("សម្អាត (Use Edge TTS)") { _, _ ->
-                prefs.edit()
-                    .remove("elevenlabs_api_key")
-                    .remove("elevenlabs_voice_id")
-                    .apply()
-                invalidateSegmentAudioCache()
-                previewVideoFile = null
-                tvStatus.text = "✅ បានប្តូរមកប្រើ Microsoft Edge Khmer Neural TTS"
+                val chosenSlot = if (radioGroup.checkedRadioButtonId == 2) 2 else 1
+                selectVoiceProfile(chosenSlot)
             }
             .setNegativeButton("បោះបង់", null)
             .show()
@@ -1095,46 +990,6 @@ class MainActivity : AppCompatActivity() {
         return -1
     }
 
-    private fun fetchElevenLabsMp3(text: String, apiKey: String, voiceId: String): ByteArray {
-        val cleanText = text.replace(Regex("\\s+"), " ").trim()
-        if (cleanText.isEmpty() || apiKey.isBlank() || voiceId.isBlank()) return ByteArray(0)
-        return try {
-            val conn = (URL("https://api.elevenlabs.io/v1/text-to-speech/$voiceId").openConnection() as HttpURLConnection).apply {
-                requestMethod = "POST"
-                setRequestProperty("xi-api-key", apiKey)
-                setRequestProperty("Content-Type", "application/json; charset=UTF-8")
-                setRequestProperty("Accept", "audio/mpeg")
-                connectTimeout = 15000
-                readTimeout = 30000
-                doOutput = true
-            }
-            val payload = JSONObject()
-                .put("text", cleanText)
-                .put("model_id", "eleven_multilingual_v2")
-                .put("voice_settings", JSONObject().put("stability", 0.5).put("similarity_boost", 0.75))
-            OutputStreamWriter(conn.outputStream, "UTF-8").use { it.write(payload.toString()) }
-            val code = conn.responseCode
-            if (code in 200..299) {
-                val bytes = conn.inputStream.use { it.readBytes() }
-                conn.disconnect()
-                if (bytes.size > 128) bytes else {
-                    safeStatus("⚠️ ElevenLabs Error: Audio response too small (${bytes.size} bytes)")
-                    ByteArray(0)
-                }
-            } else {
-                val errBody = try {
-                    BufferedReader(InputStreamReader(conn.errorStream, "UTF-8")).readText()
-                } catch (_: Exception) { "Unknown error" }
-                conn.disconnect()
-                safeStatus("⚠️ ElevenLabs API Error ($code): $errBody")
-                ByteArray(0)
-            }
-        } catch (e: Exception) {
-            safeStatus("⚠️ ElevenLabs Exception: ${e.message}")
-            ByteArray(0)
-        }
-    }
-
     private fun ensureSegmentAudio(seg: DubSegment): File? {
         val existing = seg.audioFile
         if (existing != null && existing.exists() && existing.length() > 128) return existing
@@ -1143,20 +998,7 @@ class MainActivity : AppCompatActivity() {
         val profile = voiceProfiles[slot]
         val voiceName = profile?.prebuiltVoice ?: "km-KH-PisethNeural"
 
-        // Optional ElevenLabs override if user configured API Key + Voice ID
-        val elKey = prefs.getString("elevenlabs_api_key", "")?.trim() ?: ""
-        val elVoice = prefs.getString("elevenlabs_voice_id", "")?.trim() ?: ""
-        if (elKey.isNotEmpty() && elVoice.isNotEmpty()) {
-            val elMp3 = fetchElevenLabsMp3(seg.kh, elKey, elVoice)
-            if (elMp3.isNotEmpty()) {
-                val f = File(cacheDir, "seg_${seg.index}_v${slot}_el.mp3")
-                FileOutputStream(f).use { it.write(elMp3) }
-                seg.audioFile = f
-                return f
-            }
-        }
-
-        // Primary: Microsoft Edge Neural Khmer TTS (km-KH-PisethNeural / km-KH-SreymomNeural)
+        // Microsoft Edge Neural Khmer TTS (km-KH-PisethNeural / km-KH-SreymomNeural)
         val mp3Bytes = fetchEdgeNeuralTtsMp3(seg.kh, voiceName, seg.acting, seg.vocalDelivery)
         if (mp3Bytes.isNotEmpty()) {
             val f = File(cacheDir, "seg_${seg.index}_v${slot}.mp3")

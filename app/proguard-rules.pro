@@ -7,6 +7,10 @@
 # Keep FileProvider for APK update installation
 -keep class androidx.core.content.FileProvider { *; }
 
+# Keep Google ML Kit Text Recognition (Chinese)
+-keep class com.google.mlkit.** { *; }
+-dontwarn com.google.mlkit.**
+
 # Keep line numbers for crash diagnostics
 -keepattributes SourceFile,LineNumberTable
 -renamesourcefileattribute SourceFile
